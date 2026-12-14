@@ -866,3 +866,22 @@ test("eapi requests pair the desktop User-Agent with the PC payload and host", a
   assert.ok(seenHeaders["User-Agent"].includes(`NeteaseMusicDesktop/${seenPayload.data.header.appver}`));
   assert.ok(!seenHeaders["User-Agent"].includes("iPhone"));
 });
+
+test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", async () => {
+  for (const status of [503, 429]) {
+    let ordinary = 0;
+    const { plugin } = await setup(async (url) => {
+      if (url.includes("/hotcomments/")) return { ok: false, status };
+      ordinary++;
+      return response({ code: 200, comments: [{ commentId: 17, user: { nickname: "Public" } }], total: 1 });
+    });
+    if (status === 503) {
+      const page = await plugin.comments({ trackId: "1" });
+      assert.deepEqual(page.comments.map(c => c.id), ["17"]);
+      assert.equal(ordinary, 1);
+    } else {
+      await assert.rejects(plugin.comments({ trackId: "1" }), /HTTP 429/);
+      assert.equal(ordinary, 0);
+    }
+  }
+});

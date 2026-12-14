@@ -187,7 +187,11 @@ async function request(path, params = {}, options = {}) {
   let response, body;
   try {
     response = await fetch(url, init);
-    if (!response.ok) throw new Error(`网易云请求失败（HTTP ${response.status}）`);
+    if (!response.ok) {
+      const error = new Error(`网易云请求失败（HTTP ${response.status}）`);
+      error.httpStatus = response.status;
+      throw error;
+    }
     body = await response.json();
   } catch (error) {
     if (controller.signal.aborted) throw new Error("网易云请求超时，请稍后重试");
@@ -774,9 +778,20 @@ export async function comments({ trackId, offset = 0 }) {
   const activeSession = currentSession();
   if (!commentSnapshot || commentSnapshot.thread !== identity.thread ||
       commentSnapshot.session !== activeSession || commentSnapshot.epoch !== epoch || offset === 0) {
-    const hot = await request(`/api/v1/resource/hotcomments/${identity.thread}`, {
-      rid: identity.program || identity.audio, limit: 20, offset: 0, beforeTime: 0,
-    }, { session: activeSession, keepSession: true });
+    const capturedEpoch = epoch;
+    let hot;
+    try {
+      hot = await request(`/api/v1/resource/hotcomments/${identity.thread}`, {
+        rid: identity.program || identity.audio, limit: 20, offset: 0, beforeTime: 0,
+      }, { session: activeSession, keepSession: true });
+    } catch (error) {
+      // The optional hot block must not hide chronological comments during an outage.
+      // Keep auth errors and rate limits visible.
+      if (capturedEpoch !== epoch || activeSession !== session ||
+          !(error.httpStatus >= 500 && error.httpStatus < 600)) throw error;
+      hot = {};
+    }
+    if (capturedEpoch !== epoch || activeSession !== session) throw new Error("账号状态已改变，请重试");
     const items = (hot.hotComments || []).slice().sort((a, b) => (b.likedCount || 0) - (a.likedCount || 0)).slice(0, 20);
     const unique = new Map(items.map(item => [String(item.commentId), item]));
     commentSnapshot = { thread: identity.thread, session: activeSession, epoch, items: [...unique.values()], seen: new Set(unique.keys()), cursor: 0, more: true, total: 0 };
