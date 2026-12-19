@@ -1,43 +1,48 @@
-# 网易云音乐 · MyGo Music 插件
+# 网易云音乐 Plus · MyGo Music 插件
 
-在 [MyGo Music](https://github.com/egoist/mygo-music) 中搜索和播放网易云音乐。需要 MyGo Music 0.1.21 或更新版本，无需额外服务。
+本仓库是基于上游 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（`v0.1.15`，AGPL-3.0）维护的个人功能增强版 Fork，面向 [MyGo Music](https://github.com/egoist/mygo-music) `0.1.21` 及以上版本，无需额外服务。
 
-网易云 CDN 封面使用 `{size}` 模板，由主程序按列表、卡片及播放页所需尺寸请求缩略图，减少首次下载和大图解码。0.1.20 之前的主程序不支持此模板，使用前请先升级。
+核心改动中可独立合入的部分已回馈上游（[PR #36](https://github.com/sogud/mygo-music-netease/pull/36) 发现页个性化与去水印封面、[PR #37](https://github.com/sogud/mygo-music-netease/pull/37) 评论超 1000 条 `beforeTime` 游标翻页）；本 Fork 汇总了完整增强功能，方便直接安装体验。
+
+## 相对上游 `v0.1.15` 的增强内容
+
+- **个性化发现页**：
+  - 登录后「推荐歌单」改走 `/api/v1/discovery/recommend/resource`（自动去重私人雷达并展示推荐理由），失败时依次回退 `HOMEPAGE_BLOCK_PLAYLIST_RCMD` 与公开列表；
+  - 通过单次 `/api/batch` 补齐 **雷达歌单**、**最近常听**、**风格单曲推荐**、**红心相似单曲推荐**，以及每日推荐/私人雷达入口的真实个人动态封面与文案；
+  - 新增 **分类日推** 二级页（按曲风、语种、情绪、场景浏览个性化每日推荐）；
+  - 自动清理网易云雷达/动态封面的 `imageView` + `watermark` 水印管道参数，还原纯净原版封面并支持宿主 `{size}y{size}` 按需缩略图。
+- **收藏、关注与我的主页**：
+  - 侧栏新增 **收藏的专辑**（`savedAlbums`）与 **关注的歌手**（`followed:artists`）；
+  - 支持专辑收藏/取消收藏（`saveAlbum`，详情页回显 `saved`）、歌手关注/取消关注（`followArtist`，歌手页回显 `following`）、歌单收藏/取消收藏（`savePlaylist`）、播客订阅/取消订阅（`subscribeShow`）；
+  - 接入账号菜单 **我的主页**（`account().page = "me"`），汇总展示最近播放、听歌排行、云盘、分类日推、关注的歌手、收藏的专辑与个人歌单。
+- **最近播放与听歌上报**：
+  - 新增 `recent()`（`/api/play-record/song/list`）与 `played({ id })`（`/api/feedback/weblog`）。
+- **搜索联想与完整歌单管理**：
+  - 新增搜索框实时联想建议 `suggest()`；
+  - 补齐 `createPlaylist`（新建）、`renamePlaylist`（重命名）、`deletePlaylist`（删除）与 `movePlaylistTrack`（拖拽排序）。
+- **私人漫游增强**：
+  - 启用 **心动模式**（`HEART`，`/api/playmode/intelligence/list`）；
+  - 新增 6 个实测生效的场景漫游（运动、专注、深夜 emo、通勤、助眠、放松，`SCENE_RCMD`），自动触发 MyGo Music 的封面卡片网格布局。
+- **评论与红心体验优化**：
+  - 修复评论翻页超过 1000 条时因接口 `offset <= 1000` 上限提前结束的问题，自动切换 `beforeTime` 游标续翻；
+  - 支持评论点赞/取消点赞（`likeComment`）与发表评论（`postComment`）；
+  - 将网易云评论中的 `[大哭]`、`[亲亲]`、`[哭哭]` 等常见文字表情码自动映射为原生 Emoji；
+  - 为 `like()` 与 `likedIDs()` 增加 `-460 / 460 / 405` 退避重试，降低红心同步失败概率。
 
 ## 安装和使用
 
-1. 打开 MyGo Music → 设置 → 插件 → `+` → 从 GitHub 安装，填入 `sogud/mygo-music-netease`。也可从 [Releases](https://github.com/sogud/mygo-music-netease/releases) 下载 ZIP 后从本地安装，或选择本项目文件夹。
-2. 安装后，在来源选择器中选择 **网易云音乐**。
-3. 点击 **登录**，用网易云音乐手机 App 扫码，访问自己的歌单和喜欢的音乐。
-4. 每日推荐、私人雷达和个性化歌单集中在 **发现音乐**；侧栏保留 **私人漫游** 专页和 **排行榜**。推荐歌单加载失败时，可在该区域点 **查看全部** 重试，其他入口仍可使用。
-
-## 功能
-
-- 歌曲、专辑、歌手、歌单和播客搜索，支持翻页。
-- 推荐歌单、排行榜、歌单详情，专辑和歌手详情。
-- 登录后的每日推荐、私人雷达、个性化歌单，以及持续补充歌曲的私人漫游、熟悉的歌和新发现。
-- 网易云 App 扫码登录、会话恢复、个人歌单、喜欢列表、喜欢/取消喜欢。
-- 将歌曲添加到自建歌单或从中移出；已存在的歌曲不会重复加入，混合批次只补充缺失歌曲。
-- 标准、高音质和无损音质。
-- 逐字歌词和翻译：登录后从桌面接口取回每个字的演唱时间，MyGo Music 的律动与歌词页按字点亮；无逐字数据的歌曲退回 LRC 行级歌词和翻译。
-- 歌曲和播客节目的只读评论，支持分页。
-- 登录后从「我的播客」读取网易云已订阅播客，浏览、分页播放节目；不修改订阅。
+1. **一键安装（推荐）**：在已安装 MyGo Music 的设备上打开链接 [`mygo-music://install-plugin?repo=MiohalationM/mygo-music-netease`](mygo-music://install-plugin?repo=MiohalationM/mygo-music-netease)，或在 MyGo Music → **插件 → `+` → 从 GitHub 安装** 中填入 `MiohalationM/mygo-music-netease`。
+   - 也可从本仓库 [Releases](https://github.com/MiohalationM/mygo-music-netease/releases) 下载 `netease-*.zip` 本地安装。
+   - 本插件保持 `id: "netease"`，从原版 `sogud/mygo-music-netease` 覆盖安装时可无缝保留已有的网易云登录会话。
+2. 安装后在来源选择器中选择 **网易云音乐 Plus**，扫码登录即可使用全部功能。
 
 ## 私人漫游没有歌曲时
 
-私人漫游、熟悉的歌和新发现依赖网易云的个性化服务。关闭该服务时，账号即使已经登录，电台接口也可能返回成功状态和空歌曲列表。
+私人漫游、心动模式及场景漫游依赖网易云的个性化服务。关闭该服务时，账号即使已经登录，电台接口也可能返回空列表。请在网易云官方 App 的 **设置 → 消息和隐私 → 个性化服务** 中确认开关已开启。
 
-请在网易云官方 App 的 **设置 → 消息和隐私 → 个性化服务** 中确认该开关已开启，然后回到 MyGo Music 点击 **开始收听**。该隐私设置由你在官方 App 中管理。若已开启但仍没有歌曲，请稍后重试。
+## 开发与验证
 
-电台卡片会显示这项前置条件。返回空列表时，插件会查询个性化服务设置；确认已关闭时，返回带有恢复说明的错误。重新开始收听会重新请求歌曲。
-
-## 其他 MyGo Music 插件
-
-也可以试试我们的 [Soda（汽水音乐）](https://github.com/sogud/mygo-music-soda)：在 MyGo Music 中浏览公开推荐歌单和音乐分类，无需登录即可浏览公开内容。
-
-## 开发
-
-运行不需要构建或依赖安装；Node 和 Python 仅用于本地检查及打包：
+运行不需要构建或依赖安装；Node 和 Python 仅用于本地检查、单测及打包：
 
 ```sh
 npm run check
@@ -45,12 +50,7 @@ npm test
 npm run pack
 ```
 
-[AGPL-3.0](LICENSE)
+## 致谢与许可
 
-## 云盘、听歌排行和评论
-
-发现音乐页新增音乐云盘、最近一周和所有时间听歌排行。云盘只读分页，不上传或删除歌曲；私有歌曲直接使用云盘元数据，播放仍以当前账号权限为准。排行保留网易云返回的顺序，当前宿主不支持播放次数列，也未实现实际收听时长上报。
-
-评论优先显示接口提供的最多 20 条热门评论，之后按时间加载最新评论；按评论 ID 去重并分别维护显示位置与服务端位置。
-
-支持宿主可解码的 AAC/M4A/MP4 音频，仍拒绝试听地址及无完整播放权限的结果。
+- 本项目 fork 自 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（其协议与映射又改编自 `egoist/mygo-cloudmusic`），完整第三方署名与历史变更见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- 遵循 [AGPL-3.0](LICENSE) 开源许可。

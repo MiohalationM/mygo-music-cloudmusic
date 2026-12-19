@@ -45,3 +45,18 @@ The unexposed heart-mode candidate is adapted from `HeartMode` in
 `internal/netease/radio.go` at the same preserved upstream commit. Its request
 uses NetEase's intelligence endpoint; live continuation and account validation
 remain pending, so the candidate is not listed in the plugin's navigation.
+
+Fork enhancements in https://github.com/MiohalationM/mygo-music-netease (based
+on https://github.com/sogud/mygo-music-netease at `cf74b62` / `v0.1.15`,
+AGPL-3.0-only), made on 2026-12-20:
+- Added signed-in personalized discovery home, batch personalized blocks,
+  category daily recommendations, and watermark-pipeline stripping for CDN
+  artwork URLs (submitted upstream in PR #36).
+- Added `beforeTime` cursor rollover for comment pagination past NetEase's
+  `offset <= 1000` cap (submitted upstream in PR #37).
+- Added saved albums, album/playlist/show subscriptions, artist following and
+  followed-artists page, My Page (`account().page`), recent playback and
+  scrobble reporting, search suggestions, playlist create/rename/delete/reorder,
+  comment like/post actions (referencing comment snapshot synchronization in
+  `lng205`'s PR #33), emoji shortcode mapping, Heart and scene roaming modes,
+  and transient `-460`/`405` retries for like reads and writes.
