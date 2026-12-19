@@ -1,52 +1,34 @@
 # 网易云音乐 · MyGo Music 插件 (`cloudmusic`)
 
-基于 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（`v0.1.15`，AGPL-3.0）继续完善的网易云音乐官方接口适配版插件，面向 [MyGo Music](https://github.com/egoist/mygo-music) `0.1.21` 及以上版本，无需额外服务。
+面向 [MyGo Music](https://github.com/egoist/mygo-music)（`0.1.21+`）的网易云音乐插件，开箱即用，无需额外搭建后端服务。
 
-本仓库完整保留了上游 Git 提交历史与 AGPL-3.0 署名；可独立合入的通用改进已回馈上游（[PR #36](https://github.com/sogud/mygo-music-netease/pull/36) 发现页个性化与去水印封面、[PR #37](https://github.com/sogud/mygo-music-netease/pull/37) 评论超 1000 条 `beforeTime` 游标翻页）。
+本项目基于 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（`v0.1.15`，AGPL-3.0）继续完善官方接口适配，完整保留上游提交历史与署名，通用改进也已回馈上游（[PR #36](https://github.com/sogud/mygo-music-netease/pull/36)、[PR #37](https://github.com/sogud/mygo-music-netease/pull/37)）。插件使用独立 ID（`cloudmusic`），可与原版 `netease` 插件共存，互不覆盖。
 
-插件使用独立 `id: "cloudmusic"`，可与原版 `netease` 插件共存，互不覆盖。
+## 安装
 
-## 功能与适配清单
+- **插件市场**：打开 MyGo Music → **插件**，搜索 `cloudmusic` 一键安装
+- **链接安装**：点击 [`mygo-music://install-plugin?repo=MiohalationM/mygo-music-cloudmusic`](mygo-music://install-plugin?repo=MiohalationM/mygo-music-cloudmusic)
+- **手动安装**：在 MyGo Music → **插件 → `+` → 从 GitHub 安装** 中填入 `MiohalationM/mygo-music-cloudmusic`，或从 [Releases](https://github.com/MiohalationM/mygo-music-cloudmusic/releases) 下载 ZIP 本地导入
 
-- **个性化发现页与精选歌单**：
-  - 登录后「推荐歌单」对接 `/api/v1/discovery/recommend/resource`（自动去重私人雷达并保留推荐理由），异常时依次回退 `HOMEPAGE_BLOCK_PLAYLIST_RCMD` 与公开列表；
-  - 通过单次 `/api/batch` 补齐 **雷达歌单**、**最近常听（歌单 + 专辑）**、**风格单曲推荐**、**红心相似单曲推荐**，以及每日推荐/私人雷达入口的真实动态封面与文案；
-  - 新增 **分类日推**（按曲风、语种、情绪、场景）与侧栏 **精选歌单** 广场（`/api/playlist/highquality/tags` + `/api/playlist/highquality/list`）；
-  - 自动清理网易云雷达/动态封面的 `imageView` + `watermark` 水印管道参数，还原纯净原版封面并支持宿主 `{size}y{size}` 按需缩略图。
-- **收藏、关注与我的主页**：
-  - 侧栏直达 **最近播放**（最近 100 首）、**收藏的专辑**（`savedAlbums`）、**关注的歌手**（`followed:artists`）与 **我的播客**；
-  - 支持专辑收藏/取消收藏（`saveAlbum`，详情页回显 `saved`）、歌手关注/取消关注（`followArtist`，歌手页回显 `following`）、歌单收藏/取消收藏（`savePlaylist`）、播客订阅/取消订阅（`subscribeShow`）、播客单集点赞（`likeEpisode`）与主播主页跳转（`publisherPage`）；
-  - 接入账号菜单 **我的主页**（`account().page = "me"`），自动为常用入口卡片配齐个人封面，并汇总展示关注的歌手、收藏的专辑与个人歌单。
-- **私人漫游**：
-  - 支持私人漫游、**心动模式**（`HEART`）、熟悉的歌、新发现，以及 6 个场景漫游（运动、专注、深夜 emo、通勤、助眠、放松，`SCENE_RCMD`），自动启用 MyGo Music 封面卡片网格。
-- **搜索、歌单管理与播放**：
-  - 补齐搜索框实时联想建议 `suggest()`；
-  - 补齐歌单新建（`createPlaylist`）、重命名（`renamePlaylist`）、删除（`deletePlaylist`）、加歌/删歌与拖拽排序（`movePlaylistTrack`）；
-  - 接入最近播放 `recent()` 与播放记录上报 `played()`；
-  - 插件设置提供 **「无损音质优先请求 Hi-Res」** 开关（`preferHires`），不支持 Hi-Res 的歌曲自动回落标准无损；
-  - 保留逐字歌词（`yrc`）与翻译、云盘、听歌排行、`-460` 重试等全部原有能力。
-- **评论与红心**：
-  - 修复评论翻页超过 1000 条时因接口 `offset <= 1000` 上限提前结束的问题，自动切换 `beforeTime` 游标续翻；
-  - 支持评论点赞/取消点赞（`likeComment`）与发表评论（`postComment`）；
-  - 将评论中的网易云 `[大哭]`、`[亲亲]`、`[哭哭]` 等文字表情码自动映射为原生 Emoji；
-  - 为红心读写（`like` / `likedIDs`）增加 `-460 / 460 / 405` 退避重试。
+安装后在左上角来源选择器切换至 **网易云音乐**，用手机网易云 App 扫码登录即可。
 
-## 安装和使用
+## 主要功能
 
-1. **插件市场 / 一键安装**：
-   - 在 MyGo Music → **插件** 页面直接搜索 `cloudmusic` 安装；
-   - 或在已安装 MyGo Music 的设备上打开链接 [`mygo-music://install-plugin?repo=MiohalationM/mygo-music-cloudmusic`](mygo-music://install-plugin?repo=MiohalationM/mygo-music-cloudmusic)；
-   - 或在 **插件 → `+` → 从 GitHub 安装** 中填入 `MiohalationM/mygo-music-cloudmusic`；
-   - 也可从 [Releases](https://github.com/MiohalationM/mygo-music-cloudmusic/releases) 下载 `cloudmusic-*.zip` 本地安装。
-2. 安装后在左上角来源选择器中选择 **网易云音乐**，使用网易云手机 App 扫码登录即可。
+- **个性化发现页**：登录后展示私人定制的推荐歌单、雷达歌单、最近常听（歌单与专辑）、风格/红心相似单曲推荐、每日推荐与私人雷达动态封面，并支持「分类日推」和侧栏「精选歌单」广场；自动还原无水印高清封面
+- **私人漫游**：支持私人漫游、心动模式、熟悉的歌、新发现，以及运动、专注、深夜 emo、通勤、助眠、放松 6 种场景漫游
+- **个人曲库与主页**：侧栏直达我喜欢的音乐、最近播放（最近 100 首）、收藏的专辑、关注的歌手与我的播客；点左下角头像可打开「我的主页」，集中查看听歌排行、音乐云盘与个人收藏
+- **完整互动与管理**：支持收藏/取消收藏专辑与歌单、关注/取关歌手、订阅播客与单集点赞、跳转播客主播主页；支持歌单新建、重命名、删除、增删歌曲与拖拽排序
+- **搜索与播放体验**：支持搜索实时联想、歌曲/专辑/歌手/歌单/播客分类搜索、标准/高音质/无损播放（插件设置中可开启「无损优先请求 Hi-Res」）、逐字歌词与翻译、听歌记录同步
+- **评论体验**：支持突破千条上限持续翻页、评论点赞与发表评论，自动将网易云 `[大哭]` 等文字表情转为原生 Emoji
 
-## 私人漫游没有歌曲时
+## 常见问题
 
-私人漫游、心动模式及场景漫游依赖网易云的个性化服务。关闭该服务时，账号即使已登录，电台接口也可能返回空列表。请在网易云官方 App 的 **设置 → 消息和隐私 → 个性化服务** 中确认开关已开启。
+**私人漫游或个性化推荐没有内容？**  
+私人漫游、心动模式及场景漫游依赖网易云的个性化服务。请在网易云官方 App 的 **设置 → 消息和隐私 → 个性化服务** 中确认已开启。
 
-## 开发与验证
+## 开发
 
-运行不需要构建或依赖安装；Node 和 Python 仅用于本地检查、单测及打包：
+无需构建或安装依赖，Node 与 Python 仅用于本地校验、测试与打包：
 
 ```sh
 npm run check
@@ -56,5 +38,5 @@ npm run pack
 
 ## 致谢与许可
 
-- 本项目基于 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（其协议与映射又改编自 `egoist/mygo-cloudmusic`），完整第三方署名与变更记录见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- 遵循 [AGPL-3.0](LICENSE) 开源许可。
+- 基于 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（其协议与映射改编自 `egoist/mygo-cloudmusic`），完整第三方署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+- 遵循 [AGPL-3.0](LICENSE) 开源许可
