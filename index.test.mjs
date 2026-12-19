@@ -38,6 +38,7 @@ function decode(body) {
 }
 
 const song = (id) => ({ id, name: `Song ${id}`, ar: [{ id: 5, name: "Artist" }], al: { id: 6, name: "Album" }, dt: 180000, fee: 1 });
+const neutralCover = "https://s5.music.126.net/static_public/68aea63daca57500bb3fb4b6_68aea63daca57500bb3fb4b7/public/assets/img/cover/emptyPlaylist.png";
 
 // Each public search mapping must expose a template, not the full original or
 // a fixed small picture that would also be used in Now Playing.
@@ -893,7 +894,7 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
   }
 });
 
-test("signed-in home loads hero daily tracks, 6-card featured links without duplicate covers, and capped deduplicated sections", async () => {
+test("signed-in home derives every featured cover from the page it opens, including when daily-card art differs", async () => {
   const watermarkCover = "http://p1.music.126.net/radar.jpg?imageView=1&thumbnail=800y800%7Cwatermark&type=1";
   const personalizedItems = Array.from({ length: 14 }, (_, i) => ({
     id: 6725424330 + i,
@@ -911,6 +912,9 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   });
   let seenBatchForm = null;
   const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
     if (url.includes("/api/v3/discovery/recommend/songs")) {
       return response({
         code: 200,
@@ -923,7 +927,20 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
       });
     }
     if (url.includes("/api/v6/playlist/detail")) {
-      assert.equal(new URL(url).searchParams.get("id"), "777888");
+      const id = new URL(url).searchParams.get("id");
+      if (id === "3136952023") {
+        return response({
+          code: 200,
+          playlist: {
+            id: 3136952023,
+            name: "私人雷达",
+            coverImgUrl: "http://p1.music.126.net/radar.jpg",
+            trackCount: 0,
+            trackIds: [],
+          },
+        });
+      }
+      assert.equal(id, "777888");
       return response({
         code: 200,
         playlist: {
@@ -998,8 +1015,8 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
           data: {
             items: [
               { moduleType: "daily_song_rec", title: "每日推荐 | 从「少女人形の見た夢」听起", coverUrl: "http://p1.music.126.net/daily.jpg" },
-              { moduleType: "radar", title: "今天《道》爱不释耳", coverUrl: watermarkCover },
-              { moduleType: "artist_playlist", resourceId: "777888", coverText: "歌手精选", title: "专属 Mili 精选", coverUrl: "http://p1.music.126.net/artist-card.jpg" },
+              { moduleType: "radar", title: "今天《道》爱不释耳", coverUrl: "http://p1.music.126.net/unrelated-radar.jpg" },
+              { moduleType: "artist_playlist", resourceId: "777888", coverText: "歌手精选", title: "专属 Mili 精选", coverUrl: "http://p1.music.126.net/unrelated-artist.jpg" },
               { moduleType: "user_like", title: "我喜欢的音乐", coverUrl: "http://p1.music.126.net/user-like.jpg" },
               { moduleType: "fm", title: "私人漫游", coverUrl: "http://p1.music.126.net/fm.jpg" },
             ],
@@ -1015,6 +1032,30 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
             ],
           },
         },
+      });
+    }
+    if (url.includes("/api/v1/play/record")) {
+      const type = new URL(url).searchParams.get("type");
+      return response({
+        code: 200,
+        [type === "1" ? "weekData" : "allData"]: [{
+          song: {
+            ...song(type === "1" ? 701 : 702),
+            al: { id: 6, picUrl: type === "1" ? "http://p1.music.126.net/week-first.jpg" : "http://p1.music.126.net/all-first.jpg" },
+          },
+        }],
+      });
+    }
+    if (url.includes("/api/v1/cloud/get")) {
+      return response({
+        code: 200,
+        data: [{
+          songId: 703,
+          songName: "Cloud First",
+          simpleSong: {
+            ...song(703), al: { id: 6, picUrl: "http://p1.music.126.net/cloud-first.jpg" },
+          },
+        }],
       });
     }
     if (url.includes("/eapi/")) {
@@ -1076,6 +1117,17 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   assert.equal(featured.links[1].title, "歌手精选");
   assert.equal(featured.links[1].subtitle, "专属 Mili 精选");
   assert.equal(new URL(featured.links[1].imageUrl).pathname, "/artist-card.jpg");
+  assert.deepEqual(featured.links.map(link => link.imageUrl === neutralCover
+    ? "neutral"
+    : new URL(link.imageUrl).pathname), [
+    "/radar.jpg",
+    "/artist-card.jpg",
+    "neutral",
+    "/week-first.jpg",
+    "/all-first.jpg",
+    "/cloud-first.jpg",
+  ]);
+  assert.ok(featured.links.every(link => !link.imageUrl.includes("unrelated-")));
 
   const rcmd = page.sections[2];
   assert.equal(rcmd.playlists.length, 12);
@@ -1115,6 +1167,14 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   assert.equal(new URL(artistPlaylist.imageUrl).pathname, "/artist-card.jpg");
   assert.deepEqual(artistPlaylist.sections[0].tracks.map(t => t.id), ["300"]);
   assert.equal(artistPlaylist.sections[0].empty, "歌单暂无歌曲");
+
+  assert.equal((await plugin.browse({ page: "radar" })).imageUrl, featured.links[0].imageUrl);
+  const week = await plugin.browse({ page: "record:week" });
+  const allTime = await plugin.browse({ page: "record:all" });
+  const cloud = await plugin.browse({ page: "cloud:0" });
+  assert.equal(week.sections[0].tracks[0].album.imageUrl, featured.links[3].imageUrl);
+  assert.equal(allTime.sections[0].tracks[0].album.imageUrl, featured.links[4].imageUrl);
+  assert.equal(cloud.sections[0].tracks[0].album.imageUrl, featured.links[5].imageUrl);
 });
 
 test("signed-in home falls back cleanly on transient recommend/daily errors, propagates daily 301, and rejects sign-out mid-flight", async () => {
@@ -1165,8 +1225,7 @@ test("signed-in home falls back cleanly on transient recommend/daily errors, pro
   ]);
   assert.equal(page.sections[0].links[0].subtitle, "今日日推");
   assert.equal(page.sections[0].links[1].subtitle, "今日雷达");
-  assert.equal(new URL(page.sections[0].links[2].imageUrl).pathname, "/extra-1.jpg");
-  assert.equal(new URL(page.sections[0].links[3].imageUrl).pathname, "/extra-2.jpg");
+  assert.ok(page.sections[0].links.every(link => link.imageUrl === neutralCover));
   const rcmd = page.sections.find(s => s.title === "推荐歌单");
   assert.deepEqual(rcmd.playlists.map(p => p.id), ["5239031402"]);
 
@@ -1487,7 +1546,7 @@ test("comments translate NetEase emoji shortcodes while preserving unknown brack
   assert.equal(page.comments[0].text, "好听😭😘[未知标签]\n\n回复：B：同感😭");
 });
 
-test("My Page quick links get covers; square, publisherPage, likeEpisode, recent albums and preferHires work", async () => {
+test("My Page quick links show their destination covers; square, publisherPage, likeEpisode and preferHires work", async () => {
   const eapiCalls = [];
   const { plugin } = await setup(async (url, init) => {
     if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture", avatarUrl: "http://p1.music.126.net/av.jpg" } });
@@ -1496,6 +1555,34 @@ test("My Page quick links get covers; square, publisherPage, likeEpisode, recent
     if (url.includes("/api/user/playlist")) return response({ code: 200, more: false, playlist: [{ id: 9, name: "Mine", coverImgUrl: "http://p1.music.126.net/p.jpg", creator: { userId: 8 } }] });
     if (url.includes("/api/play-record/song/list")) {
       return response({ code: 200, data: { list: [{ playTime: 1000, data: { ...song(1), al: { id: 6, name: "Al", picUrl: "http://p1.music.126.net/r.jpg" } } }] } });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      assert.equal(new URL(url).searchParams.get("id"), "3136952023");
+      return response({
+        code: 200,
+        playlist: { id: 3136952023, name: "私人雷达", coverImgUrl: "http://p1.music.126.net/radar-me.jpg" },
+      });
+    }
+    if (url.includes("/api/v1/play/record")) {
+      const type = new URL(url).searchParams.get("type");
+      return response({
+        code: 200,
+        [type === "1" ? "weekData" : "allData"]: [{
+          song: {
+            ...song(type === "1" ? 701 : 702),
+            al: { id: 6, picUrl: type === "1" ? "http://p1.music.126.net/week-me.jpg" : "http://p1.music.126.net/all-me.jpg" },
+          },
+        }],
+      });
+    }
+    if (url.includes("/api/v1/cloud/get")) {
+      return response({
+        code: 200,
+        data: [{
+          songId: 703,
+          simpleSong: { ...song(703), al: { picUrl: "http://p1.music.126.net/cloud-me.jpg" } },
+        }],
+      });
     }
     if (url.includes("/api/playlist/highquality/tags")) return response({ code: 200, tags: [{ name: "ACG" }] });
     if (url.includes("/api/playlist/highquality/list")) {
@@ -1520,11 +1607,21 @@ test("My Page quick links get covers; square, publisherPage, likeEpisode, recent
   const me = await plugin.browse({ page: "me" });
   const quick = me.sections.find(s => s.title === "常用入口");
   assert.equal(quick.links.length, 6);
-  assert.ok(quick.links.every(l => l.imageUrl.startsWith("https://p1.music.126.net/")));
+  assert.deepEqual(quick.links.map(link => link.imageUrl === neutralCover
+    ? "neutral"
+    : new URL(link.imageUrl).pathname), [
+    "/r.jpg",
+    "/radar-me.jpg",
+    "/week-me.jpg",
+    "/all-me.jpg",
+    "/cloud-me.jpg",
+    "neutral",
+  ]);
 
   const square = await plugin.browse({ page: "square" });
   assert.equal(square.sections[0].playlists[0].id, "88");
   assert.equal(square.sections[1].links[0].title, "ACG");
+  assert.equal(square.sections[1].links[0].imageUrl, neutralCover);
   const tagSquare = await plugin.browse({ page: square.sections[1].links[0].page });
   assert.equal(tagSquare.title, "ACG · 精选歌单");
 
@@ -1541,7 +1638,7 @@ test("My Page quick links get covers; square, publisherPage, likeEpisode, recent
   assert.equal(eapiCalls[1].data.encodeType, "flac");
 });
 
-test("square caps featured playlists at 18, matches non-overlapping category covers, and paginates with lasttime", async () => {
+test("square caps featured playlists at 18, uses neutral aggregate covers, and paginates with lasttime", async () => {
   const highqualityCalls = [];
   const allPlaylists = Array.from({ length: 42 }, (_, i) => ({
     id: 1000 + i,
@@ -1588,13 +1685,8 @@ test("square caps featured playlists at 18, matches non-overlapping category cov
   assert.equal(categories.links.length, 24);
   assert.equal(new Set(categories.links.map(l => l.title)).size, 24);
 
-  const featuredCovers = new Set(featured.playlists.map(p => p.imageUrl));
   const categoryCovers = categories.links.map(l => l.imageUrl);
-  assert.ok(categoryCovers.every(url => url && !featuredCovers.has(url)), "category covers must not overlap with featured playlists");
-  assert.equal(new Set(categoryCovers).size, 24, "category covers must be unique when spare pool is sufficient");
-  // ACG and 摇滚 should prefer tag-matched spare covers (hq-25 and hq-26).
-  assert.match(categories.links.find(l => l.title === "ACG").imageUrl, /hq-25\.jpg/);
-  assert.match(categories.links.find(l => l.title === "摇滚").imageUrl, /hq-26\.jpg/);
+  assert.ok(categoryCovers.every(url => url === neutralCover));
 
   assert.equal(featured.morePage, `square:tag:${encodeURIComponent("全部")}:${1700000000000 - 17 * 1000}`);
   const page2 = await plugin.browse({ page: featured.morePage });
@@ -1631,8 +1723,9 @@ test("charts groups official/genre/global charts, filters sponsored charts, and 
   assert.deepEqual(charts.sections[2].playlists.map(p => p.name), ["美国Billboard榜"]);
 });
 
-test("home deduplicates radar playlists against recommendations; guest home, recommendations, me, daily:categories and stations avoid duplicate/blank covers", async () => {
-  // 1. Guest home shows public playlists first and reserves tail covers for links.
+test("recommendation lists keep real covers while aggregate links and fallbacks use neutral music artwork", async () => {
+  // 1. Guest home shows public playlists with their real covers. Links that
+  // lead to private or aggregate destinations must not borrow unrelated art.
   const { plugin: guest } = await setup(async (url) => {
     if (url.includes("/api/personalized/playlist")) {
       return response({
@@ -1653,9 +1746,10 @@ test("home deduplicates radar playlists against recommendations; guest home, rec
   const guestFrontCovers = new Set(shownGuest.map(p => p.imageUrl));
   assert.equal(guestLinks.length, 6);
   assert.ok(guestLinks.every(l => l.imageUrl && !guestFrontCovers.has(l.imageUrl)));
-  assert.equal(new Set(guestLinks.map(l => l.imageUrl)).size, 6);
+  assert.ok(guestLinks.every(l => l.imageUrl === neutralCover));
 
-  // 2. Cold-start daily:categories and stations hydrate covers; recommendations strips PRIVATE_RADAR; home deduplicates radar; me avoids lower covers.
+  // 2. Recommendations strip PRIVATE_RADAR, home deduplicates radar, and
+  // aggregate genre links use the neutral artwork.
   const categoryTopics = [
     ["嘻哈", "说唱精选"],
     ["电音", "电音舞曲"],
@@ -1742,6 +1836,31 @@ test("home deduplicates radar playlists against recommendations; guest home, rec
         playlist: [{ id: 9, name: "Mine", coverImgUrl: "http://p1.music.126.net/lower-pl.jpg", creator: { userId: 8 } }],
       });
     }
+    if (url.includes("/api/v6/playlist/detail")) {
+      assert.equal(new URL(url).searchParams.get("id"), "3136952023");
+      return response({
+        code: 200,
+        playlist: { id: 3136952023, name: "私人雷达", coverImgUrl: "http://p1.music.126.net/target-radar.jpg" },
+      });
+    }
+    if (url.includes("/api/v1/play/record")) {
+      const type = new URL(url).searchParams.get("type");
+      return response({
+        code: 200,
+        [type === "1" ? "weekData" : "allData"]: [{
+          song: {
+            ...song(type === "1" ? 701 : 702),
+            al: { id: 6, picUrl: type === "1" ? "http://p1.music.126.net/target-week.jpg" : "http://p1.music.126.net/target-all.jpg" },
+          },
+        }],
+      });
+    }
+    if (url.includes("/api/v1/cloud/get")) {
+      return response({
+        code: 200,
+        data: [{ songId: 703, simpleSong: { ...song(703), al: { picUrl: "http://p1.music.126.net/target-cloud.jpg" } } }],
+      });
+    }
     if (url.includes("/api/play-record/song/list")) {
       return response({
         code: 200,
@@ -1757,15 +1876,9 @@ test("home deduplicates radar playlists against recommendations; guest home, rec
 
   const dailyCats = await plugin.browse({ page: "daily:categories" });
   const catCovers = dailyCats.sections[0].links.map(l => l.imageUrl);
-  assert.ok(catCovers.every(Boolean), "cold-start daily:categories must hydrate covers");
-  assert.equal(new Set(catCovers).size, 12);
+  assert.ok(catCovers.every(url => url === neutralCover));
   assert.ok(dailyCats.sections[0].links.every(link => !link.subtitle), "category cards should stay concise");
   assert.equal(dailyCats.subtitle, "按风格和场景听");
-  const coverFor = title => dailyCats.sections[0].links.find(link => link.title === title).imageUrl;
-  assert.match(coverFor("嘻哈"), /rec-0\.jpg/);
-  assert.match(coverFor("二次元"), /rec-8\.jpg/);
-  assert.match(coverFor("日语"), /jp\.jpg/);
-  assert.match(coverFor("摇滚"), /rec-10\.jpg/);
 
   const recs = await plugin.browse({ page: "recommendations" });
   assert.ok(!recs.sections[0].playlists.some(p => p.id === "3136952023"));
@@ -1778,8 +1891,16 @@ test("home deduplicates radar playlists against recommendations; guest home, rec
   const me = await plugin.browse({ page: "me" });
   const meLinks = me.sections.find(s => s.title === "常用入口").links;
   assert.equal(meLinks.length, 6);
-  assert.ok(meLinks.every(l => l.imageUrl && !l.imageUrl.includes("lower-alb.jpg") && !l.imageUrl.includes("lower-pl.jpg")));
-  assert.equal(new Set(meLinks.map(l => l.imageUrl)).size, 6);
+  assert.deepEqual(meLinks.map(link => link.imageUrl === neutralCover
+    ? "neutral"
+    : new URL(link.imageUrl).pathname), [
+    "/daily-1.jpg",
+    "/target-radar.jpg",
+    "/target-week.jpg",
+    "/target-all.jpg",
+    "/target-cloud.jpg",
+    "neutral",
+  ]);
 });
 
 test("song details and static pages are cached per account, never cache failures, and reset on sign-out", async () => {
@@ -2108,41 +2229,20 @@ test("saving or removing a playlist invalidates cached pages before they are sho
   assert.equal(chartCalls, 3);
 });
 
-test("a failed station artwork request is retried, including when private recommendations are empty", async () => {
-  let calls = 0;
-  const { plugin: guest } = await setup(async (url) => {
-    assert.ok(url.includes("/api/personalized/playlist"));
-    calls++;
-    if (calls === 1) throw new Error("synthetic outage");
-    return response({
-      code: 200,
-      result: Array.from({ length: 12 }, (_, i) => ({
-        id: 100 + i, name: `Cover ${i}`, picUrl: `http://p1.music.126.net/cover-${i}.jpg`,
-      })),
-    });
+test("station cards use neutral music artwork without fetching unrelated recommendation covers", async () => {
+  let requests = 0;
+  const { plugin: guest } = await setup(async () => {
+    requests++;
+    throw new Error("stations must not request decorative covers");
   });
-  assert.ok((await guest.stations()).every(station => station.imageUrl === ""));
-  assert.ok((await guest.stations()).every(station => station.imageUrl.startsWith("https://p1.music.126.net/")));
-  assert.equal(calls, 2);
+  assert.ok((await guest.stations()).every(station => station.imageUrl === neutralCover));
 
-  let publicCalls = 0;
-  const { plugin: signedIn } = await setup(async (url) => {
-    if (url.includes("/api/v1/discovery/recommend/resource")) {
-      return response({ code: 200, recommend: [] });
-    }
-    assert.ok(url.includes("/api/personalized/playlist"));
-    publicCalls++;
-    if (publicCalls === 1) throw new Error("synthetic outage");
-    return response({
-      code: 200,
-      result: Array.from({ length: 12 }, (_, i) => ({
-        id: 200 + i, name: `Cover ${i}`, picUrl: `http://p1.music.126.net/signed-${i}.jpg`,
-      })),
-    });
+  const { plugin: signedIn } = await setup(async () => {
+    requests++;
+    throw new Error("stations must not request decorative covers");
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-  assert.ok((await signedIn.stations()).every(station => station.imageUrl === ""));
-  assert.ok((await signedIn.stations()).every(station => station.imageUrl.startsWith("https://p1.music.126.net/")));
-  assert.equal(publicCalls, 2);
+  assert.ok((await signedIn.stations()).every(station => station.imageUrl === neutralCover));
+  assert.equal(requests, 0);
 });
 
 test("square pagination never offers a cursor that stalled and retries a failed page", async () => {

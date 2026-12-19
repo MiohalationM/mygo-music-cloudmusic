@@ -32,8 +32,6 @@ let profileCheckedAt = 0;
 let likedCache = null;
 let likedRevision = 0;
 const pendingStreams = new Map();
-let discoveryCovers = null;
-let discoveryArt = null;
 let heartState = null;
 let pendingHeart = null;
 let commentSnapshot = null;
@@ -132,8 +130,6 @@ function clearSession() {
   profileCheckedAt = 0;
   likedCache = null;
   pendingStreams.clear();
-  discoveryCovers = null;
-  discoveryArt = null;
   heartState = null;
   pendingHeart = null;
   commentSnapshot = null;
@@ -527,8 +523,6 @@ export async function signIn() {
       // Reject requests started against the previous account during QR login.
       epoch++;
       pendingStreams.clear();
-      discoveryCovers = null;
-      discoveryArt = null;
       heartState = null;
       pendingHeart = null;
       profileCheckedAt = Date.now();
@@ -663,12 +657,7 @@ function toHomeTracks(block) {
 
 async function discoveryPlaylists(activeSession = currentSession(), limit = 24) {
   const data = await request("/api/personalized/playlist", { limit }, { session: activeSession });
-  const playlists = (data.result || []).map(toPlaylist);
-  // Keep artwork titles so category links can choose a matching picture.
-  mergeDiscoveryArt(playlists.map(item => ({
-    url: item.imageUrl, title: item.name, description: item.description,
-  })));
-  return playlists;
+  return (data.result || []).map(toPlaylist);
 }
 
 async function dailyRecommendTracks(activeSession, generation) {
@@ -726,7 +715,7 @@ async function fetchHomeBatch(activeSession, generation) {
     similarSection: null,
     fallbackPlaylists: [],
     recentSection: null,
-    dailyCards: { extraCovers: [] },
+    dailyCards: {},
   };
 
   const customize = batch["/api/pc/customize/block/page"];
@@ -765,11 +754,10 @@ async function fetchHomeBatch(activeSession, generation) {
   const daily = batch["/api/pc/daily/rcmd/block"];
   if (Number(daily?.code) === 200) {
     for (const item of daily.data?.items || []) {
-      const cover = artworkURL(item?.coverUrl);
       if (item?.moduleType === "daily_song_rec" && !result.dailyCards.daily) {
-        result.dailyCards.daily = { subtitle: item.title || "", imageUrl: cover };
+        result.dailyCards.daily = { subtitle: item.title || "" };
       } else if (item?.moduleType === "radar" && !result.dailyCards.radar) {
-        result.dailyCards.radar = { subtitle: item.title || "", imageUrl: cover };
+        result.dailyCards.radar = { subtitle: item.title || "" };
       } else if (item?.moduleType === "artist_playlist" && !result.dailyCards.artist) {
         const id = validNumericID(item.resourceId);
         if (id) {
@@ -777,12 +765,8 @@ async function fetchHomeBatch(activeSession, generation) {
             id,
             title: item.coverText || item.title || "歌手精选",
             subtitle: item.title || "专属歌手精选歌单",
-            imageUrl: cover,
           };
         }
-      }
-      if (cover && ["user_like", "fm", "artist_playlist"].includes(item?.moduleType)) {
-        result.dailyCards.extraCovers.push(cover);
       }
     }
   }
@@ -825,112 +809,41 @@ const SQUARE_FEATURED_LIMIT = 18;
 const OFFICIAL_CHART_NAMES = new Set(["飙升榜", "新歌榜", "原创榜", "热歌榜"]);
 const SPONSORED_CHART_PATTERN = /(车友爱听榜|荣耀音乐|小天才|喜力|蛋仔派对|LOOK直播|星云榜|音乐合伙人|黑胶VIP)/i;
 const GLOBAL_CHART_PATTERN = /(UK|Billboard|Beatport|Oricon|NRJ|俄罗斯|全球|欧美|韩语|日语|俄语|越南语|泰语)/i;
+// Aggregate destinations such as "分类日推" have no single representative
+// cover. Use NetEase's own neutral music artwork instead of borrowing an
+// unrelated playlist picture that looks like the destination's content.
 const NEUTRAL_MUSIC_COVER = "https://s5.music.126.net/static_public/68aea63daca57500bb3fb4b6_68aea63daca57500bb3fb4b7/public/assets/img/cover/emptyPlaylist.png";
 
-const CATEGORY_COVER_HINTS = [
-  [/嘻哈|说唱|rap/i, ["嘻哈", "说唱", "rap", "hip-hop", "hiphop", "trap"]],
-  [/电音|电子|dj/i, ["电音", "电子", "edm", "funk", "phonk", "house", "techno", "dj", "舞曲", "蹦迪"]],
-  [/民谣|folk/i, ["民谣", "folk", "木吉他", "校园"]],
-  [/华语|国语|中文/i, ["华语", "国语", "中文", "粤语", "港台"]],
-  [/轻音乐|纯音乐/i, ["轻音乐", "纯音乐", "器乐", "piano", "钢琴", "bgm", "治愈"]],
-  [/国风|古风|古典中国/i, ["国风", "古风", "中国风", "江湖", "东方美学", "古筝", "戏曲"]],
-  [/欧美|英文/i, ["欧美", "英文", "english", "billboard", "global"]],
-  [/r&b|rhythm.?and.?blues/i, ["r&b", "rhythm", "soul", "灵魂乐"]],
-  [/二次元|动漫|acg/i, ["二次元", "动漫", "acg", "游戏", "vtuber", "初音", "原神", "鸣潮", "动画"]],
-  [/韩系|韩语|韩流|k-?pop/i, ["韩系", "韩语", "韩流", "kpop", "k-pop", "korea"]],
-  [/日系|日语|日文|j-?pop/i, ["日系", "日语", "日文", "jpop", "j-pop", "japan"]],
-  [/摇滚|rock/i, ["摇滚", "rock", "乐队"]],
-  [/金属|metal/i, ["金属", "metal", "硬核", "重金属"]],
-  [/爵士|jazz/i, ["爵士", "jazz", "bossa", "swing"]],
-  [/古典|classical/i, ["古典", "classical", "交响", "巴洛克", "协奏曲"]],
-  [/雷鬼|reggae/i, ["雷鬼", "reggae", "ska"]],
-  [/蓝调|blues/i, ["蓝调", "blues"]],
-  [/乡村|country/i, ["乡村", "country", "americana"]],
-  [/新世纪|new.?age/i, ["新世纪", "new age", "冥想", "疗愈音乐"]],
-  [/独立|indie/i, ["独立", "indie", "另类", "小众"]],
-];
-
-function mergeDiscoveryArt(entries = []) {
-  const art = discoveryArt || (discoveryArt = []);
-  const seen = new Set(art.map(item => item.url));
-  for (const entry of entries) {
-    const item = typeof entry === "string" ? { url: entry, title: "" } : entry;
-    if (!item?.url || seen.has(item.url)) continue;
-    seen.add(item.url);
-    art.push({ url: item.url, title: item.title || "", description: item.description || "" });
-  }
-  discoveryCovers = art.map(item => item.url);
-  return art;
+function coverOrNeutral(url) {
+  return artworkURL(url) || NEUTRAL_MUSIC_COVER;
 }
 
-function unusedDiscoveryCover(used) {
-  for (const item of discoveryArt || []) {
-    if (!used.has(item.url)) {
-      used.add(item.url);
-      return item.url;
-    }
-  }
-  return NEUTRAL_MUSIC_COVER;
+async function playlistCover(id, activeSession, generation) {
+  const data = await request("/api/v6/playlist/detail", { id, n: 1 }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+  return String(data.playlist?.id) === id ? artworkURL(data.playlist.coverImgUrl) : "";
 }
 
-function semanticCategoryCover(tagName, used) {
-  const value = String(tagName || "");
-  const hint = CATEGORY_COVER_HINTS.find(([pattern]) => pattern.test(value));
-  if (hint) {
-    let best = null;
-    let bestScore = 0;
-    for (const item of discoveryArt || []) {
-      if (used.has(item.url)) continue;
-      const text = `${item.title} ${item.description}`.toLowerCase();
-      const score = hint[1].reduce((total, keyword) => total + (text.includes(keyword.toLowerCase()) ? 1 : 0), 0);
-      if (score > bestScore) {
-        best = item;
-        bestScore = score;
-      }
-    }
-    if (best) {
-      used.add(best.url);
-      return best.url;
-    }
-  }
-  return NEUTRAL_MUSIC_COVER;
+async function recordCover(profileID, type, activeSession, generation) {
+  const data = await request("/api/v1/play/record", { uid: profileID, type }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+  const entries = type === 1 ? data.weekData : data.allData;
+  const song = (Array.isArray(entries) ? entries : [])
+    .find(entry => validNumericID(entry?.song?.id))?.song;
+  return artworkURL(song?.al?.picUrl || song?.album?.picUrl);
 }
 
-async function ensureCoverPool(minCount, activeSession = currentSession(), generation = epoch) {
-  if ((discoveryArt?.length || 0) >= minCount) return discoveryCovers || [];
-  if (activeSession.cookies.MUSIC_U) {
-    try {
-      const list = await personalizedRecommendPlaylists(activeSession, generation);
-      if (list.length) {
-        mergeDiscoveryArt(list.map(item => ({
-          url: item.imageUrl, title: item.name, description: item.description,
-        })));
-      }
-    } catch (error) {
-      if (error.code === "signIn") throw error;
-    }
-    if ((discoveryArt?.length || 0) >= minCount) return discoveryCovers || [];
-  }
-  try {
-    const data = await request("/api/personalized/playlist", { limit: Math.max(40, minCount) }, {
-      session: activeSession, keepSession: true,
-    });
-    if (activeSession === session && generation === epoch) {
-      mergeDiscoveryArt((data.result || []).map(item => {
-        const playlist = toPlaylist(item);
-        return { url: playlist.imageUrl, title: playlist.name, description: playlist.description };
-      }));
-    }
-  } catch (error) {
-    if (error.code === "signIn") throw error;
-  }
-  return discoveryCovers || [];
-}
-
-function discoveryCover(index) {
-  return discoveryCovers?.length
-    ? discoveryCovers[index % discoveryCovers.length]
-    : discoveryArt ? NEUTRAL_MUSIC_COVER : "";
+async function cloudCover(activeSession, generation) {
+  const data = await request("/api/v1/cloud/get", { limit: 1, offset: 0 }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+  const song = Array.isArray(data.data) ? data.data[0]?.simpleSong || {} : {};
+  return artworkURL(song.al?.picUrl || song.album?.picUrl);
 }
 
 async function discoverySection(activeSession = currentSession(), limit = 24) {
@@ -957,27 +870,17 @@ async function loadHome() {
   if (!activeSession.cookies.MUSIC_U) {
     const discovery = await discoverySection(activeSession, 40);
     const publicPlaylists = (discovery.playlists || []).slice(0, 24);
-    const usedCovers = new Set(publicPlaylists.map(item => item.imageUrl).filter(Boolean));
-    const pickGuestCover = () => unusedDiscoveryCover(usedCovers);
     const recommendations = { ...discovery, playlists: publicPlaylists, morePage: "discovery" };
     const publicLinks = [
-      { title: "精选歌单", subtitle: "按分类发现官方精选歌单", page: "square" },
-      { title: "排行榜", subtitle: "官方榜单与新歌热榜", page: "charts" },
+      { title: "精选歌单", subtitle: "按分类发现官方精选歌单", page: "square", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "排行榜", subtitle: "官方榜单与新歌热榜", page: "charts", imageUrl: NEUTRAL_MUSIC_COVER },
     ];
-    for (const link of publicLinks) {
-      const imageUrl = pickGuestCover();
-      if (imageUrl) link.imageUrl = imageUrl;
-    }
     const privateLinks = [
-      { title: "每日推荐", subtitle: "登录后每天更新，为你推荐好音乐", page: "daily" },
-      { title: "私人雷达", subtitle: "登录后发现属于你的音乐", page: "radar" },
-      { title: "听歌排行", subtitle: "登录后查看最近一周常听", page: "record:week" },
-      { title: "音乐云盘", subtitle: "登录后播放我的云盘歌曲", page: "cloud:0" },
+      { title: "每日推荐", subtitle: "登录后每天更新，为你推荐好音乐", page: "daily", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "私人雷达", subtitle: "登录后发现属于你的音乐", page: "radar", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "听歌排行", subtitle: "登录后查看最近一周常听", page: "record:week", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "音乐云盘", subtitle: "登录后播放我的云盘歌曲", page: "cloud:0", imageUrl: NEUTRAL_MUSIC_COVER },
     ];
-    for (const link of privateLinks) {
-      const imageUrl = pickGuestCover();
-      if (imageUrl) link.imageUrl = imageUrl;
-    }
     return {
       title: "发现音乐", subtitle: "网易云音乐 · 发现喜欢的音乐",
       sections: [
@@ -1016,53 +919,46 @@ async function loadHome() {
     checkAccountSession(activeSession, generation);
   }
 
-  discoveryArt = [];
-  discoveryCovers = [];
-  mergeDiscoveryArt([
-    ...(recommendations.playlists || []).map(item => ({ url: item.imageUrl, title: item.name, description: item.description })),
-    ...personalized.map(item => ({ url: item.imageUrl, title: item.name, description: item.description })),
-    ...(batch?.radarSection?.playlists || []).map(item => ({ url: item.imageUrl, title: item.name, description: item.description })),
-    ...dailyTracks.map(track => ({ url: track.album?.imageUrl, title: track.album?.name || track.name })),
-    ...(batch?.styleSection?.tracks || []).map(track => ({ url: track.album?.imageUrl, title: track.album?.name || track.name })),
-    ...(batch?.similarSection?.tracks || []).map(track => ({ url: track.album?.imageUrl, title: track.album?.name || track.name })),
-    ...(batch?.dailyCards?.extraCovers || []).map(url => ({ url, title: "" })),
-  ]);
-
   const dailyCard = batch?.dailyCards?.daily;
   const radarCard = batch?.dailyCards?.radar;
   const artistCard = batch?.dailyCards?.artist;
-  const usedLinkCovers = new Set([
-    dailyTracks[0]?.album?.imageUrl,
-    ...(recommendations.playlists || []).map(item => item.imageUrl),
-  ].filter(Boolean));
-  const claimLinkCover = (...preferred) => {
-    for (const candidate of preferred) {
-      if (candidate && !usedLinkCovers.has(candidate)) {
-        usedLinkCovers.add(candidate);
-        return candidate;
-      }
-    }
-    return unusedDiscoveryCover(usedLinkCovers);
+  const profileID = validNumericID(activeSession.profile?.id);
+  const coverResults = await Promise.allSettled([
+    playlistCover(PRIVATE_RADAR, activeSession, generation),
+    artistCard?.id ? playlistCover(String(artistCard.id), activeSession, generation) : Promise.resolve(""),
+    profileID ? recordCover(profileID, 1, activeSession, generation) : Promise.resolve(""),
+    profileID ? recordCover(profileID, 0, activeSession, generation) : Promise.resolve(""),
+    profileID ? cloudCover(activeSession, generation) : Promise.resolve(""),
+  ]);
+  for (const outcome of coverResults) {
+    if (outcome.status === "rejected" && outcome.reason?.code === "signIn") throw outcome.reason;
+  }
+  checkAccountSession(activeSession, generation);
+  const destinationCover = index => {
+    const outcome = coverResults[index];
+    return outcome.status === "fulfilled" ? coverOrNeutral(outcome.value) : NEUTRAL_MUSIC_COVER;
   };
+  const [radarCover, artistCover, weekCover, allTimeCover, cloudFirstCover] =
+    coverResults.map((_, index) => destinationCover(index));
 
   const featuredLinks = dailyTracks.length
     ? [
-      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: claimLinkCover(radarCard?.imageUrl) },
+      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: radarCover },
       artistCard?.id
-        ? { title: artistCard.title, subtitle: artistCard.subtitle, page: `playlist:${artistCard.id}`, imageUrl: claimLinkCover(artistCard.imageUrl) }
-        : { title: "排行榜", subtitle: "网易云官方榜单", page: "charts", imageUrl: claimLinkCover() },
-      { title: "分类日推", subtitle: "按风格和场景听", page: "daily:categories", imageUrl: claimLinkCover() },
-      { title: "听歌排行", subtitle: "最近一周常听", page: "record:week", imageUrl: claimLinkCover() },
-      { title: "全部时间", subtitle: "所有时间听歌排行", page: "record:all", imageUrl: claimLinkCover() },
-      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: claimLinkCover() },
+        ? { title: artistCard.title, subtitle: artistCard.subtitle, page: `playlist:${artistCard.id}`, imageUrl: artistCover }
+        : { title: "排行榜", subtitle: "网易云官方榜单", page: "charts", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "分类日推", subtitle: "按风格和场景听", page: "daily:categories", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "听歌排行", subtitle: "最近一周常听", page: "record:week", imageUrl: weekCover },
+      { title: "全部时间", subtitle: "所有时间听歌排行", page: "record:all", imageUrl: allTimeCover },
+      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: cloudFirstCover },
     ]
     : [
-      { title: "每日推荐", subtitle: dailyCard?.subtitle || "每天更新，为你推荐好音乐", page: "daily", imageUrl: claimLinkCover(dailyCard?.imageUrl) },
-      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: claimLinkCover(radarCard?.imageUrl) },
-      { title: "分类日推", subtitle: "按风格和场景听", page: "daily:categories", imageUrl: claimLinkCover() },
-      { title: "听歌排行", subtitle: "最近一周常听", page: "record:week", imageUrl: claimLinkCover() },
-      { title: "全部时间", subtitle: "所有时间听歌排行", page: "record:all", imageUrl: claimLinkCover() },
-      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: claimLinkCover() },
+      { title: "每日推荐", subtitle: dailyCard?.subtitle || "每天更新，为你推荐好音乐", page: "daily", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: radarCover },
+      { title: "分类日推", subtitle: "按风格和场景听", page: "daily:categories", imageUrl: NEUTRAL_MUSIC_COVER },
+      { title: "听歌排行", subtitle: "最近一周常听", page: "record:week", imageUrl: weekCover },
+      { title: "全部时间", subtitle: "所有时间听歌排行", page: "record:all", imageUrl: allTimeCover },
+      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: cloudFirstCover },
     ];
 
   const sections = [];
@@ -1136,64 +1032,34 @@ async function loadBrowse({ page }) {
     const generation = epoch;
     const profile = await requireAccount();
     checkAccountSession(activeSession, generation);
-    const [artistsRes, albumsRes, playlistsRes, recentRes] = await Promise.allSettled([
+    const [artistsRes, albumsRes, playlistsRes, recentRes, radarRes, weekRes, allTimeRes, cloudRes] = await Promise.allSettled([
       followedArtists(12),
       savedAlbums({ offset: 0 }),
       playlists(),
       recent(),
+      playlistCover(PRIVATE_RADAR, activeSession, generation),
+      recordCover(profile.id, 1, activeSession, generation),
+      recordCover(profile.id, 0, activeSession, generation),
+      cloudCover(activeSession, generation),
     ]);
-    for (const outcome of [artistsRes, albumsRes, playlistsRes, recentRes]) {
+    for (const outcome of [artistsRes, albumsRes, playlistsRes, recentRes, radarRes, weekRes, allTimeRes, cloudRes]) {
       if (outcome.status === "rejected" && outcome.reason?.code === "signIn") throw outcome.reason;
     }
     checkAccountSession(activeSession, generation);
-    const lowerCovers = new Set([
-      ...(albumsRes.status === "fulfilled" ? albumsRes.value.albums.slice(0, 12).map(item => item.imageUrl) : []),
-      ...(playlistsRes.status === "fulfilled" ? playlistsRes.value.slice(0, 12).map(item => item.imageUrl) : []),
-    ].filter(Boolean));
-    const recentCovers = recentRes.status === "fulfilled"
-      ? recentRes.value.map(item => item.album?.imageUrl).filter(Boolean)
-      : [];
-    const preferredCovers = [...new Set([
-      ...recentCovers.filter(url => !lowerCovers.has(url)),
-      ...(discoveryCovers || []).filter(url => !lowerCovers.has(url)),
-      ...(albumsRes.status === "fulfilled" ? albumsRes.value.albums.slice(12).map(item => item.imageUrl) : []),
-      ...(playlistsRes.status === "fulfilled" ? playlistsRes.value.slice(12).map(item => item.imageUrl) : []),
-      ...(profile.imageUrl && !lowerCovers.has(profile.imageUrl) ? [profile.imageUrl] : []),
-    ].filter(Boolean))];
-    const fallbackCovers = [...new Set([
-      ...preferredCovers,
-      ...recentCovers,
-      ...(albumsRes.status === "fulfilled" ? albumsRes.value.albums.map(item => item.imageUrl) : []),
-      ...(playlistsRes.status === "fulfilled" ? playlistsRes.value.map(item => item.imageUrl) : []),
-      ...(discoveryCovers || []),
-      profile.imageUrl,
-    ].filter(Boolean))];
-    const usedMeCovers = new Set();
-    let fallbackIndex = 0;
-    const pickMeCover = () => {
-      for (const candidate of preferredCovers) {
-        if (!usedMeCovers.has(candidate)) {
-          usedMeCovers.add(candidate);
-          return candidate;
-        }
-      }
-      if (!fallbackCovers.length) return "";
-      for (const candidate of fallbackCovers) {
-        if (!usedMeCovers.has(candidate)) {
-          usedMeCovers.add(candidate);
-          return candidate;
-        }
-      }
-      return fallbackCovers[fallbackIndex++ % fallbackCovers.length];
-    };
+    const resolvedCover = outcome => outcome.status === "fulfilled"
+      ? coverOrNeutral(outcome.value)
+      : NEUTRAL_MUSIC_COVER;
+    const recentFirstCover = recentRes.status === "fulfilled"
+      ? coverOrNeutral(recentRes.value[0]?.album?.imageUrl)
+      : NEUTRAL_MUSIC_COVER;
     const sections = [
       { title: "常用入口", links: [
-        { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent", imageUrl: pickMeCover() },
-        { title: "私人雷达", subtitle: "发现属于你的音乐", page: "radar", imageUrl: pickMeCover() },
-        { title: "最近一周", subtitle: "听歌排行", page: "record:week", imageUrl: pickMeCover() },
-        { title: "所有时间", subtitle: "听歌排行", page: "record:all", imageUrl: pickMeCover() },
-        { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: pickMeCover() },
-        { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories", imageUrl: pickMeCover() },
+        { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent", imageUrl: recentFirstCover },
+        { title: "私人雷达", subtitle: "发现属于你的音乐", page: "radar", imageUrl: resolvedCover(radarRes) },
+        { title: "最近一周", subtitle: "听歌排行", page: "record:week", imageUrl: resolvedCover(weekRes) },
+        { title: "所有时间", subtitle: "听歌排行", page: "record:all", imageUrl: resolvedCover(allTimeRes) },
+        { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: resolvedCover(cloudRes) },
+        { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories", imageUrl: NEUTRAL_MUSIC_COVER },
       ] },
     ];
     if (artistsRes.status === "fulfilled" && artistsRes.value.length) {
@@ -1229,36 +1095,7 @@ async function loadBrowse({ page }) {
       rawPlaylists.push(item);
     }
     const featuredRaw = rawPlaylists.slice(0, SQUARE_FEATURED_LIMIT);
-    const spareRaw = rawPlaylists.slice(SQUARE_FEATURED_LIMIT);
     const playlists = featuredRaw.map(toPlaylist);
-    const shownCovers = new Set(playlists.map(item => item.imageUrl).filter(Boolean));
-    const spareEntries = spareRaw.map(item => ({
-      tags: Array.isArray(item.tags) ? item.tags : [],
-      imageUrl: toPlaylist(item).imageUrl,
-    })).filter(entry => entry.imageUrl);
-    const usedTagCovers = new Set(shownCovers);
-    const sparePool = [
-      ...spareEntries.map(entry => entry.imageUrl),
-      ...(discoveryCovers || []),
-    ].filter(Boolean);
-    const fallbackCovers = playlists.map(item => item.imageUrl).filter(Boolean);
-    let fallbackIndex = 0;
-    const pickTagCover = (tagName) => {
-      const tagged = spareEntries.find(entry => entry.tags.includes(tagName) && !usedTagCovers.has(entry.imageUrl));
-      if (tagged) {
-        usedTagCovers.add(tagged.imageUrl);
-        return tagged.imageUrl;
-      }
-      for (const candidate of sparePool) {
-        if (!usedTagCovers.has(candidate)) {
-          usedTagCovers.add(candidate);
-          return candidate;
-        }
-      }
-      return fallbackCovers.length
-        ? fallbackCovers[fallbackIndex++ % fallbackCovers.length]
-        : discoveryCover(fallbackIndex++);
-    };
     const seenTags = new Set();
     const links = (tagsRes.tags || [])
       .filter(tag => {
@@ -1271,7 +1108,7 @@ async function loadBrowse({ page }) {
         title: tag.name,
         subtitle: "精品歌单",
         page: `square:tag:${encodeURIComponent(tag.name)}:0`,
-        imageUrl: pickTagCover(tag.name),
+        imageUrl: NEUTRAL_MUSIC_COVER,
       }));
     const hasMore = rawPlaylists.length > SQUARE_FEATURED_LIMIT || Boolean(listRes.more);
     const nextCursor = Number(featuredRaw.at(-1)?.updateTime || listRes.lasttime || 0);
@@ -1390,7 +1227,10 @@ async function loadBrowse({ page }) {
     // Never label its anonymous response as someone's personal radar.
     await requireAccount();
     const radar = await playlist({ id: PRIVATE_RADAR });
-    return { title: "私人雷达", subtitle: radar.name, sections: [{ tracks: radar.tracks }] };
+    return {
+      title: "私人雷达", subtitle: radar.name, imageUrl: radar.imageUrl,
+      sections: [{ tracks: radar.tracks }],
+    };
   }
   if (page === "daily") {
     await requireAccount();
@@ -1399,20 +1239,9 @@ async function loadBrowse({ page }) {
     return { title: "每日推荐", sections: [{ tracks: (await songDetails(songs.map(song => song.id), songs)).map(toTrack) }] };
   }
   if (page === "daily:categories") {
-    const activeSession = currentSession();
-    const generation = epoch;
     await requireAccount();
-    checkAccountSession(activeSession, generation);
-    const data = await request("/api/homepage/daily/song/config/get", {}, { session: activeSession, keepSession: true });
-    checkAccountSession(activeSession, generation);
+    const data = await request("/api/homepage/daily/song/config/get", {}, { keepSession: true });
     const categories = Array.isArray(data.data?.categorys) ? data.data.categorys : [];
-    const totalTags = categories.reduce((count, category) => count + (category.tagVOList || [])
-      .filter(tag => validNumericID(category?.categoryId) && validNumericID(tag?.tagId) && tag?.tagName).length, 0);
-    if (totalTags > 0 && (discoveryArt?.length || 0) < totalTags) {
-      await ensureCoverPool(totalTags, activeSession, generation);
-      checkAccountSession(activeSession, generation);
-    }
-    const usedCategoryCovers = new Set();
     const sections = categories.map(category => {
       const categoryId = validNumericID(category?.categoryId);
       if (!categoryId) return null;
@@ -1423,9 +1252,8 @@ async function loadBrowse({ page }) {
           const link = {
             title: tag.tagName,
             page: `daily:tag:${tagId}:${categoryId}`,
+            imageUrl: NEUTRAL_MUSIC_COVER,
           };
-          const imageUrl = semanticCategoryCover(tag.tagName, usedCategoryCovers);
-          if (imageUrl) link.imageUrl = imageUrl;
           return link;
         });
       return links.length ? { title: category.categoryName || "分类", links } : null;
@@ -1485,9 +1313,6 @@ async function loadBrowse({ page }) {
     await requireAccount();
     checkAccountSession(activeSession, generation);
     const playlists = await personalizedRecommendPlaylists(activeSession, generation);
-    mergeDiscoveryArt(playlists.map(item => ({
-      url: item.imageUrl, title: item.name, description: item.description,
-    })));
     return { title: "个性化歌单", sections: [{ playlists, empty: "暂时没有推荐歌单" }] };
   }
   if (page !== "charts") throw fail("unsupported", "没有这个页面");
@@ -2303,22 +2128,17 @@ function stationList() {
     { id: "FAMILIAR", name: "熟悉的歌", description: "回到熟悉的旋律" },
     { id: "EXPLORE", name: "新发现", description: "探索还没听过的音乐" },
     ...SCENE_STATIONS,
-  ].map((station, index) => ({
+  ].map((station) => ({
     id: station.id,
     name: station.name,
     // Older hosts replace source errors with a generic toast, so keep the
     // prerequisite visible on the station card as well.
     description: `${signedIn ? "" : "登录后可用。"}${station.description}。需在网易云 App 中开启「个性化服务」。`,
-    imageUrl: discoveryCover(index),
+    imageUrl: NEUTRAL_MUSIC_COVER,
   }));
 }
 
 export async function stations() {
-  const activeSession = currentSession();
-  const generation = epoch;
-  if (discoveryArt === null) {
-    await ensureCoverPool(10, activeSession, generation);
-  }
   return stationList();
 }
 
