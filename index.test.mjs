@@ -364,7 +364,8 @@ test("guests can discover entries but private recommendations ask for sign-in", 
   const home = await plugin.home();
   assert.ok(home.sections.some(section => section.links?.some(link => link.page === "daily")));
   const stations = await plugin.stations();
-  assert.equal(stations.length, 3);
+  assert.equal(stations.length, 4);
+  assert.ok(stations.some(station => station.id === "HEART"));
   assert.ok(stations.every(station => station.description.includes("个性化服务")));
   for (const page of ["daily", "radar", "recommendations"]) await assert.rejects(plugin.browse({ page }), { code: "signIn" });
   await assert.rejects(plugin.stationNext({ id: "DEFAULT" }), { code: "signIn" });
@@ -1135,4 +1136,131 @@ test("comments switch to beforeTime pagination before NetEase's offset 1000 cap 
   assert.equal(btCalls.length, 4); // 990, 1020 (failed), 1020 (retried), 1050
   assert.equal(btCalls[1].beforeTime, btCalls[2].beforeTime);
   assert.ok(btCalls.every(c => c.offset === 0));
+});
+
+test("collections, follows, saved albums and My Page map NetEase endpoints accurately", async () => {
+  const eapiCalls = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture", avatarUrl: "http://p1.music.126.net/av.jpg" } });
+    if (url.includes("/api/album/sublist")) {
+      return response({ code: 200, hasMore: false, data: [{ id: 101, name: "Album A", picUrl: "http://p1.music.126.net/a.jpg", artists: [{ id: 5, name: "Artist" }] }] });
+    }
+    if (url.includes("/api/artist/sublist")) {
+      return response({ code: 200, hasMore: false, data: [{ id: 5, name: "Artist", picUrl: "http://p1.music.126.net/ar.jpg" }] });
+    }
+    if (url.includes("/api/user/playlist")) {
+      return response({ code: 200, more: false, playlist: [{ id: 9, name: "Mine", creator: { userId: 8, nickname: "Fixture" } }] });
+    }
+    if (url.includes("/api/v1/album/101")) {
+      return response({ code: 200, album: { id: 101, name: "Album A", picUrl: "http://p1.music.126.net/a.jpg" }, songs: [song(1)] });
+    }
+    if (url.includes("/api/album/detail/dynamic")) return response({ code: 200, isSub: true });
+    if (url.includes("/api/v1/artist/5")) {
+      return response({ code: 200, artist: { id: 5, name: "Artist", followed: true }, hotSongs: [song(1)] });
+    }
+    if (url.includes("/api/artist/albums/5")) return response({ code: 200, hotAlbums: [], more: false });
+    const { path, data } = decode(init.body);
+    if (path === "/api/v3/song/detail") {
+      return response({ code: 200, songs: [song(1)], privileges: [{ id: 1, st: 0, pl: 320000 }] });
+    }
+    eapiCalls.push({ path, data });
+    return response({ code: 200 });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  const acc = await plugin.account();
+  assert.equal(acc.page, "me");
+
+  const albums = await plugin.savedAlbums({ offset: 0 });
+  assert.equal(albums.albums.length, 1);
+  assert.equal(albums.albums[0].saved, true);
+  assert.equal(albums.more, false);
+
+  const albumPage = await plugin.album({ id: "101" });
+  assert.equal(albumPage.album.saved, true);
+
+  const artistPage = await plugin.artist({ id: "5" });
+  assert.equal(artistPage.artist.following, true);
+
+  const followed = await plugin.browse({ page: "followed:artists" });
+  assert.deepEqual(followed.sections[0].artists.map(a => [a.id, a.following]), [["5", true]]);
+
+  const me = await plugin.browse({ page: "me" });
+  assert.equal(me.title, "Fixture");
+  assert.ok(me.sections.some(s => s.title === "关注的歌手"));
+  assert.ok(me.sections.some(s => s.title === "收藏的专辑"));
+  assert.ok(me.sections.some(s => s.title === "创建的歌单"));
+
+  await plugin.saveAlbum({ id: "101", on: true });
+  await plugin.saveAlbum({ id: "101", on: false });
+  await plugin.followArtist({ id: "5", on: true });
+  await plugin.followArtist({ id: "5", on: false });
+  await plugin.savePlaylist({ id: "9", on: true });
+  await plugin.subscribeShow({ id: "7", on: false });
+  assert.deepEqual(eapiCalls.map(c => c.path), [
+    "/api/album/sub", "/api/album/unsub",
+    "/api/artist/sub", "/api/artist/unsub",
+    "/api/playlist/subscribe", "/api/djradio/unsub",
+  ]);
+  assert.equal(eapiCalls[3].data.artistIds, '["5"]');
+});
+
+test("suggest, recent, played, playlist management and comment actions work cleanly", async () => {
+  const eapiCalls = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture", avatarUrl: "http://p1.music.126.net/av.jpg" } });
+    if (url.includes("/api/search/suggest/keyword")) {
+      return response({ code: 200, result: { allMatch: [{ keyword: "夏影" }, { keyword: "夏影 麻枝准" }, { keyword: "夏影" }] } });
+    }
+    if (url.includes("/api/play-record/song/list")) {
+      return response({ code: 200, data: { list: [{ playTime: 1000, data: song(2) }, { playTime: 900, data: song(1) }] } });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({ code: 200, playlist: { id: 9, trackCount: 3, trackIds: [{ id: 10 }, { id: 20 }, { id: 30 }] } });
+    }
+    if (url.includes("/hotcomments/")) return response({ code: 200, hotComments: [] });
+    if (url.includes("/v1/resource/comments/")) {
+      return response({ code: 200, comments: [{ commentId: 50, content: "old", likedCount: 1, liked: false, user: { nickname: "A" } }], total: 1, more: false });
+    }
+    const { path, data } = decode(init.body);
+    if (path === "/api/v3/song/detail") {
+      return response({ code: 200, songs: [song(1), song(2)], privileges: [{ id: 1, st: 0, pl: 320000 }, { id: 2, st: 0, pl: 320000 }] });
+    }
+    eapiCalls.push({ path, data });
+    if (path === "/api/playlist/create") return response({ code: 200, id: 77, playlist: { id: 77, name: data.name, creator: { userId: 8, nickname: "Fixture" } } });
+    if (path === "/api/resource/comments/add") return response({ code: 200, comment: { commentId: 99, content: data.content, time: 123456, user: { nickname: "Fixture" } } });
+    return response({ code: 200 });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  assert.deepEqual(await plugin.suggest({ query: "夏影" }), ["夏影", "夏影 麻枝准"]);
+  assert.deepEqual(await plugin.suggest({ query: "   " }), []);
+
+  const rec = await plugin.recent();
+  assert.deepEqual(rec.map(t => t.id), ["2", "1"]);
+  await plugin.played({ id: "2" });
+
+  const created = await plugin.createPlaylist({ name: "新歌单" });
+  assert.equal(created.id, "77");
+  assert.equal(created.mine, true);
+  await plugin.renamePlaylist({ id: "77", name: "改名歌单" });
+  await plugin.movePlaylistTrack({ id: "9", from: 2, to: 0 });
+  await plugin.deletePlaylist({ id: "77" });
+
+  await plugin.comments({ trackId: "1" });
+  await plugin.likeComment({ trackId: "1", commentId: "50", on: true });
+  const posted = await plugin.postComment({ trackId: "1", text: "好听" });
+  assert.equal(posted.id, "99");
+  assert.equal(posted.text, "好听");
+
+  const moveCall = eapiCalls.find(c => c.path === "/api/playlist/manipulate/tracks");
+  assert.equal(moveCall.data.op, "update");
+  assert.equal(moveCall.data.trackIds, "[30,10,20]");
+  assert.deepEqual(eapiCalls.map(c => c.path), [
+    "/api/feedback/weblog",
+    "/api/playlist/create",
+    "/api/playlist/update/name",
+    "/api/playlist/manipulate/tracks",
+    "/api/playlist/delete",
+    "/api/v1/comment/like",
+    "/api/resource/comments/add",
+  ]);
 });

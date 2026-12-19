@@ -134,6 +134,7 @@ function clearSession() {
   discoveryCovers = null;
   heartState = null;
   pendingHeart = null;
+  commentSnapshot = null;
   host.storage.remove("session");
 }
 
@@ -241,7 +242,9 @@ async function request(path, params = {}, options = {}) {
 const eapi = (path, params, options = {}) => request(path, params, { ...options, eapi: true });
 
 function toArtist(artist = {}) {
-  return { id: String(artist.id || ""), name: artist.name || "", imageUrl: artworkURL(artist.img1v1Url || artist.picUrl) };
+  const result = { id: String(artist.id || ""), name: artist.name || "", imageUrl: artworkURL(artist.img1v1Url || artist.picUrl) };
+  if (artist.followed !== undefined) result.following = !!artist.followed;
+  return result;
 }
 
 function toAlbum(album = {}) {
@@ -346,13 +349,15 @@ async function songDetails(ids, originals = [], options = {}) {
 async function profileFor(activeSession) {
   const data = await request("/api/nuser/account/get", {}, { session: activeSession });
   const profile = activeSession.cookies.MUSIC_U ? data.profile : null;
-  return profile ? { id: String(profile.userId), name: profile.nickname, imageUrl: artworkURL(profile.avatarUrl) } : null;
+  return profile ? { id: String(profile.userId), name: profile.nickname, imageUrl: artworkURL(profile.avatarUrl), page: "me" } : null;
 }
 
 export async function account() {
   const activeSession = currentSession();
   if (!activeSession.cookies.MUSIC_U) return null;
-  if (activeSession.profile && Date.now() - profileCheckedAt < 60000) return activeSession.profile;
+  if (activeSession.profile && Date.now() - profileCheckedAt < 60000) {
+    return activeSession.profile.page ? activeSession.profile : { ...activeSession.profile, page: "me" };
+  }
   try {
     const profile = await profileFor(activeSession);
     // A QR login can finish without another epoch change. Do not apply the
@@ -406,6 +411,7 @@ export async function signIn() {
       pendingHeart = null;
       profileCheckedAt = Date.now();
       likedCache = null;
+      commentSnapshot = null;
       persistSession();
       host.signInPrompt({ text: "登录成功" });
       return pending.profile;
@@ -435,6 +441,64 @@ export async function search({ query, kind = "tracks", offset = 0 }) {
   const items = result[type[1]] || [];
   const records = kind === "tracks" ? await songDetails(items.map((song) => song.id), items) : items;
   return { [kind]: records.map(type[3]), more: items.length > 0 && offset + items.length < (result[type[2]] || 0) };
+}
+
+export async function suggest({ query }) {
+  const text = String(query || "").trim();
+  if (!text) return [];
+  const data = await request("/api/search/suggest/keyword", { s: text }, { keepSession: true });
+  const seen = new Set();
+  const out = [];
+  for (const item of data.result?.allMatch || []) {
+    const keyword = String(item?.keyword || "").trim();
+    if (!keyword || seen.has(keyword)) continue;
+    seen.add(keyword);
+    out.push(keyword);
+  }
+  return out;
+}
+
+export async function recent() {
+  const activeSession = currentSession();
+  const generation = epoch;
+  if (!activeSession.cookies.MUSIC_U) return [];
+  const data = await request("/api/play-record/song/list", { limit: 50 }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+  const songs = (data.data?.list || []).map(item => item?.data).filter(song => validNumericID(song?.id));
+  if (!songs.length) return [];
+  const tracks = (await songDetails(songs.map(song => song.id), songs, {
+    session: activeSession, keepSession: true,
+  })).map(toTrack);
+  checkAccountSession(activeSession, generation);
+  return tracks;
+}
+
+export async function played({ id }) {
+  const activeSession = currentSession();
+  if (!activeSession.cookies.MUSIC_U) return;
+  const identity = trackIdentity(id);
+  if (identity.program || !identity.audio) return;
+  try {
+    await eapi("/api/feedback/weblog", {
+      logs: JSON.stringify([{
+        action: "play",
+        json: {
+          type: "song",
+          wifi: 0,
+          download: 0,
+          id: identity.audio,
+          time: 0,
+          end: "ui",
+          source: "list",
+          sourceId: "",
+        },
+      }]),
+    }, { session: activeSession, keepSession: true });
+  } catch (error) {
+    if (error.code === "signIn") throw error;
+  }
 }
 
 function localClientTime(now = new Date()) {
@@ -676,6 +740,7 @@ export async function home() {
   sections.push(
     { title: "私人漫游", stations: stationList() },
     { title: "我的音乐", links: [
+      { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent" },
       { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
       { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
       { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
@@ -689,7 +754,86 @@ export async function home() {
   };
 }
 
+async function followedArtists(limit = 2000) {
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  const result = new Map();
+  for (let offset = 0; offset < limit;) {
+    const pageLimit = Math.min(100, limit - offset);
+    const data = await request("/api/artist/sublist", { limit: pageLimit, offset, total: "true" }, {
+      session: activeSession, keepSession: true,
+    });
+    checkAccountSession(activeSession, generation);
+    const items = data.data || [];
+    const previousSize = result.size;
+    for (const item of items) {
+      const id = validNumericID(item?.id);
+      if (id) result.set(id, { ...toArtist(item), following: true });
+    }
+    if (!data.hasMore || !items.length || result.size === previousSize) break;
+    offset += items.length;
+  }
+  return [...result.values()];
+}
+
 export async function browse({ page }) {
+  if (page === "me") {
+    const activeSession = currentSession();
+    const generation = epoch;
+    const profile = await requireAccount();
+    checkAccountSession(activeSession, generation);
+    const [artistsRes, albumsRes, playlistsRes] = await Promise.allSettled([
+      followedArtists(12),
+      savedAlbums({ offset: 0 }),
+      playlists(),
+    ]);
+    for (const outcome of [artistsRes, albumsRes, playlistsRes]) {
+      if (outcome.status === "rejected" && outcome.reason?.code === "signIn") throw outcome.reason;
+    }
+    checkAccountSession(activeSession, generation);
+    const sections = [
+      { title: "常用入口", links: [
+        { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent" },
+        { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
+        { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
+        { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
+        { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories" },
+      ] },
+    ];
+    if (artistsRes.status === "fulfilled" && artistsRes.value.length) {
+      sections.push({ title: "关注的歌手", artists: artistsRes.value, morePage: "followed:artists" });
+    }
+    if (albumsRes.status === "fulfilled" && albumsRes.value.albums.length) {
+      sections.push({ title: "收藏的专辑", albums: albumsRes.value.albums.slice(0, 12) });
+    }
+    if (playlistsRes.status === "fulfilled" && playlistsRes.value.length) {
+      const created = playlistsRes.value.filter(item => item.mine);
+      const saved = playlistsRes.value.filter(item => !item.mine);
+      if (created.length) sections.push({ title: "创建的歌单", playlists: created });
+      if (saved.length) sections.push({ title: "收藏的歌单", playlists: saved });
+    }
+    return {
+      title: profile.name || "我的主页",
+      subtitle: "网易云音乐 · 我的主页",
+      imageUrl: profile.imageUrl || "",
+      sections,
+    };
+  }
+  if (page === "followed:artists") {
+    const artists = await followedArtists();
+    return {
+      title: "关注的歌手",
+      subtitle: artists.length ? `共关注 ${artists.length} 位歌手` : "网易云音乐",
+      sections: [{ artists, empty: "还没有关注的歌手" }],
+    };
+  }
+  if (page === "recent") {
+    await requireAccount();
+    const tracks = await recent();
+    return { title: "最近播放", sections: [{ tracks, empty: "暂无最近播放记录" }] };
+  }
   if (/^cloud:\d+$/.test(page)) {
     await requireAccount();
     const offset = pageOffset(Number(page.slice(6)));
@@ -866,9 +1010,92 @@ export async function show({ id, offset = 0 }) {
 }
 
 export async function album({ id }) {
-  const data = await request(`/api/v1/album/${idOf(id)}`);
+  id = idOf(id);
+  const activeSession = currentSession();
+  const generation = epoch;
+  const data = await request(`/api/v1/album/${id}`, {}, { session: activeSession });
   if (!data.album) throw fail("unavailable", "专辑不可用");
-  return { album: toAlbum(data.album), tracks: (await songDetails((data.songs || []).map((song) => song.id), data.songs || [])).map(toTrack) };
+  const result = toAlbum(data.album);
+  if (activeSession.cookies.MUSIC_U) {
+    try {
+      const dynamic = await request("/api/album/detail/dynamic", { id }, {
+        session: activeSession, keepSession: true,
+      });
+      checkAccountSession(activeSession, generation);
+      if (typeof dynamic.isSub === "boolean") result.saved = dynamic.isSub;
+    } catch (error) {
+      if (error.code === "signIn") throw error;
+      checkAccountSession(activeSession, generation);
+    }
+  }
+  return {
+    album: result,
+    tracks: (await songDetails((data.songs || []).map((song) => song.id), data.songs || [], {
+      session: activeSession,
+    })).map(toTrack),
+  };
+}
+
+export async function savedAlbums({ offset = 0 }) {
+  offset = pageOffset(offset);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  const data = await request("/api/album/sublist", { limit: PAGE_SIZE, offset, total: "true" }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+  const albums = (data.data || []).map(item => ({ ...toAlbum(item), saved: true }));
+  return { albums, more: !!data.hasMore && albums.length > 0 };
+}
+
+export async function saveAlbum({ id, on }) {
+  const aid = idOf(id);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi(on ? "/api/album/sub" : "/api/album/unsub", { id: aid }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+}
+
+export async function followArtist({ id, on }) {
+  const aid = idOf(id);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi(on ? "/api/artist/sub" : "/api/artist/unsub", {
+    artistId: aid, artistIds: JSON.stringify([aid]),
+  }, { session: activeSession, keepSession: true });
+  checkAccountSession(activeSession, generation);
+}
+
+export async function savePlaylist({ id, on }) {
+  const pid = idOf(id);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi(on ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe", { id: pid }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+}
+
+export async function subscribeShow({ id, on }) {
+  const sid = idOf(id);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi(on ? "/api/djradio/sub" : "/api/djradio/unsub", { id: sid }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
 }
 
 async function artistAlbums(id) {
@@ -1020,12 +1247,81 @@ async function manipulatePlaylistTracks(op, id, trackIds) {
   likedCache = null;
 }
 
+export async function createPlaylist({ name }) {
+  const title = String(name || "").trim();
+  if (!title) throw new Error("歌单名称不能为空");
+  const activeSession = currentSession();
+  const generation = epoch;
+  const profile = await requireAccount();
+  checkAccountSession(activeSession, generation);
+  const data = await eapi("/api/playlist/create", {
+    uid: profile.id, name: title, privacy: 0, type: "NORMAL",
+  }, { session: activeSession, keepSession: true });
+  checkAccountSession(activeSession, generation);
+  const created = data.playlist || { id: data.id, name: title, creator: { userId: profile.id, nickname: profile.name } };
+  if (!validNumericID(created.id)) throw new Error("网易云未返回新建歌单信息");
+  return { ...toPlaylist(created), mine: true };
+}
+
+export async function renamePlaylist({ id, name }) {
+  const pid = idOf(id);
+  const title = String(name || "").trim();
+  if (!title) throw new Error("歌单名称不能为空");
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi("/api/playlist/update/name", { id: pid, name: title }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+}
+
+export async function deletePlaylist({ id }) {
+  const pid = idOf(id);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi("/api/playlist/delete", { pid, ids: JSON.stringify([pid]) }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+}
+
 export async function addToPlaylist({ id, trackIds }) {
   await manipulatePlaylistTracks("add", id, trackIds);
 }
 
 export async function removeFromPlaylist({ id, trackIds }) {
   await manipulatePlaylistTracks("del", id, trackIds);
+}
+
+export async function movePlaylistTrack({ id, from, to }) {
+  const pid = idOf(id);
+  if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 0 || to < 0) {
+    throw new Error("无效的歌曲排序位置");
+  }
+  if (from === to) return;
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  const detail = await request("/api/v6/playlist/detail", { id: pid, n: PLAYLIST_LIMIT }, {
+    session: activeSession, keepSession: true,
+  });
+  checkAccountSession(activeSession, generation);
+  const source = detail.playlist;
+  const ids = (source?.trackIds || []).map(track => validNumericID(track?.id)).filter(Boolean);
+  if (String(source?.id) !== pid || ids.length < (source?.trackCount || 0) || from >= ids.length || to >= ids.length) {
+    throw new Error("无法确认歌单的完整歌曲顺序，请刷新后重试");
+  }
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  await eapi("/api/playlist/manipulate/tracks", {
+    op: "update", pid, trackIds: JSON.stringify(ids.map(Number)), imme: "true",
+  }, { session: activeSession, keepSession: true });
+  checkAccountSession(activeSession, generation);
 }
 
 export async function comments({ trackId, offset = 0 }) {
@@ -1100,6 +1396,64 @@ export async function comments({ trackId, offset = 0 }) {
   finally { if (state.pending === pending) state.pending = null; }
   if (state.session !== session || state.epoch !== epoch) throw new Error("账号状态已改变，请重试");
   return { comments: state.items.slice(offset, offset + PAGE_SIZE).map(toComment), total: state.total, more: offset + PAGE_SIZE < state.items.length || state.more };
+}
+
+export async function likeComment({ trackId, commentId, on }) {
+  const identity = trackIdentity(trackId);
+  const cid = idOf(commentId);
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await eapi(on ? "/api/v1/comment/like" : "/api/v1/comment/unlike", {
+    threadId: identity.thread, commentId: cid,
+  }, { session: activeSession, keepSession: true });
+  checkAccountSession(activeSession, generation);
+  if (commentSnapshot && commentSnapshot.thread === identity.thread &&
+      commentSnapshot.session === activeSession && commentSnapshot.epoch === generation) {
+    const item = commentSnapshot.items.find(entry => String(entry.commentId) === cid);
+    if (item && !!item.liked !== !!on) {
+      item.liked = !!on;
+      item.likedCount = Math.max(0, (Number(item.likedCount) || 0) + (on ? 1 : -1));
+    }
+  }
+}
+
+export async function postComment({ trackId, text }) {
+  const identity = trackIdentity(trackId);
+  const content = String(text || "").trim();
+  if (!content) throw new Error("评论内容不能为空");
+  const activeSession = currentSession();
+  const generation = epoch;
+  const profile = await requireAccount();
+  checkAccountSession(activeSession, generation);
+  const data = await eapi("/api/resource/comments/add", {
+    threadId: identity.thread, content,
+  }, { session: activeSession, keepSession: true });
+  checkAccountSession(activeSession, generation);
+  const raw = {
+    commentId: data.comment?.commentId ?? Date.now(),
+    content: data.comment?.content || content,
+    time: data.comment?.time || Date.now(),
+    likedCount: data.comment?.likedCount || 0,
+    liked: !!data.comment?.liked,
+    beReplied: data.comment?.beReplied,
+    user: {
+      nickname: data.comment?.user?.nickname || profile.name || "",
+      avatarUrl: data.comment?.user?.avatarUrl || profile.imageUrl || "",
+    },
+  };
+  if (commentSnapshot && commentSnapshot.thread === identity.thread &&
+      commentSnapshot.session === activeSession && commentSnapshot.epoch === generation) {
+    const id = String(raw.commentId);
+    if (!commentSnapshot.seen.has(id)) {
+      commentSnapshot.seen.add(id);
+      commentSnapshot.items.unshift(raw);
+      commentSnapshot.total++;
+      commentSnapshot.cursor++;
+    }
+  }
+  return toComment(raw);
 }
 
 // Word-timed lyrics (yrc) are served only by the desktop endpoint, and only
@@ -1259,6 +1613,7 @@ async function loadStream(id, quality, generation) {
 function stationList() {
   return [
     { id: "DEFAULT", name: "私人漫游", description: "随心听，持续推荐你可能喜欢的歌曲" },
+    { id: "HEART", name: "心动模式", description: "基于我喜欢的音乐持续穿插相似推荐" },
     { id: "FAMILIAR", name: "熟悉的歌", description: "回到熟悉的旋律" },
     { id: "EXPLORE", name: "新发现", description: "探索还没听过的音乐" },
   ].map((station, index) => ({
@@ -1271,7 +1626,18 @@ function stationList() {
 }
 
 export async function stations() {
-  if (discoveryCovers === null) await discoverySection();
+  const activeSession = currentSession();
+  if (discoveryCovers === null) {
+    if (activeSession.cookies.MUSIC_U) {
+      try {
+        const playlists = await personalizedRecommendPlaylists(activeSession, epoch);
+        if (playlists.length) discoveryCovers = playlists.map(item => item.imageUrl).filter(Boolean);
+      } catch (error) {
+        if (error.code === "signIn") throw error;
+      }
+    }
+    if (discoveryCovers === null) await discoverySection(activeSession);
+  }
   return stationList();
 }
 
