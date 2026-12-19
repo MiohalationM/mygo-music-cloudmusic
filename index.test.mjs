@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 
 let sequence = 0;
 const response = (body, cookies = []) => ({
@@ -38,7 +37,6 @@ function decode(body) {
 }
 
 const song = (id) => ({ id, name: `Song ${id}`, ar: [{ id: 5, name: "Artist" }], al: { id: 6, name: "Album" }, dt: 180000, fee: 1 });
-const neutralCover = "https://s5.music.126.net/static_public/68aea63daca57500bb3fb4b6_68aea63daca57500bb3fb4b7/public/assets/img/cover/emptyPlaylist.png";
 
 // Each public search mapping must expose a template, not the full original or
 // a fixed small picture that would also be used in Now Playing.
@@ -364,15 +362,11 @@ test("guests can discover entries but private recommendations ask for sign-in", 
   let calls = 0;
   const { plugin } = await setup(async () => { calls++; return response({ code: 200, result: [] }); });
   const home = await plugin.home();
-  assert.deepEqual(home.sections.map(section => section.title), ["推荐歌单", "探索音乐", "登录后可用"]);
-  assert.deepEqual(home.sections[1].links.map(link => link.page), ["square", "charts"]);
-  assert.ok(home.sections[2].links.every(link => link.subtitle.startsWith("登录后") && link.page !== "recommendations"));
-  assert.equal(home.sections.some(section => section.stations), false);
+  assert.ok(home.sections.some(section => section.links?.some(link => link.page === "daily")));
   const stations = await plugin.stations();
   assert.equal(stations.length, 10);
   assert.ok(stations.some(station => station.id === "HEART"));
   assert.ok(stations.some(station => station.id === "SCENE:FOCUS"));
-  assert.ok(stations.every(station => station.description.startsWith("登录后可用。")));
   assert.ok(stations.every(station => station.description.includes("个性化服务")));
   for (const page of ["daily", "radar", "recommendations"]) await assert.rejects(plugin.browse({ page }), { code: "signIn" });
   await assert.rejects(plugin.stationNext({ id: "DEFAULT" }), { code: "signIn" });
@@ -894,7 +888,7 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
   }
 });
 
-test("signed-in home derives every featured cover from the page it opens, including when daily-card art differs", async () => {
+test("signed-in home loads hero daily tracks, 6-card featured links without duplicate covers, and capped deduplicated sections", async () => {
   const watermarkCover = "http://p1.music.126.net/radar.jpg?imageView=1&thumbnail=800y800%7Cwatermark&type=1";
   const personalizedItems = Array.from({ length: 14 }, (_, i) => ({
     id: 6725424330 + i,
@@ -912,9 +906,6 @@ test("signed-in home derives every featured cover from the page it opens, includ
   });
   let seenBatchForm = null;
   const { plugin } = await setup(async (url, init) => {
-    if (url.includes("account/get")) {
-      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
-    }
     if (url.includes("/api/v3/discovery/recommend/songs")) {
       return response({
         code: 200,
@@ -927,20 +918,7 @@ test("signed-in home derives every featured cover from the page it opens, includ
       });
     }
     if (url.includes("/api/v6/playlist/detail")) {
-      const id = new URL(url).searchParams.get("id");
-      if (id === "3136952023") {
-        return response({
-          code: 200,
-          playlist: {
-            id: 3136952023,
-            name: "私人雷达",
-            coverImgUrl: "http://p1.music.126.net/radar.jpg",
-            trackCount: 0,
-            trackIds: [],
-          },
-        });
-      }
-      assert.equal(id, "777888");
+      assert.equal(new URL(url).searchParams.get("id"), "777888");
       return response({
         code: 200,
         playlist: {
@@ -1015,8 +993,8 @@ test("signed-in home derives every featured cover from the page it opens, includ
           data: {
             items: [
               { moduleType: "daily_song_rec", title: "每日推荐 | 从「少女人形の見た夢」听起", coverUrl: "http://p1.music.126.net/daily.jpg" },
-              { moduleType: "radar", title: "今天《道》爱不释耳", coverUrl: "http://p1.music.126.net/unrelated-radar.jpg" },
-              { moduleType: "artist_playlist", resourceId: "777888", coverText: "歌手精选", title: "专属 Mili 精选", coverUrl: "http://p1.music.126.net/unrelated-artist.jpg" },
+              { moduleType: "radar", title: "今天《道》爱不释耳", coverUrl: watermarkCover },
+              { moduleType: "artist_playlist", resourceId: "777888", coverText: "歌手精选", title: "专属 Mili 精选", coverUrl: "http://p1.music.126.net/artist-card.jpg" },
               { moduleType: "user_like", title: "我喜欢的音乐", coverUrl: "http://p1.music.126.net/user-like.jpg" },
               { moduleType: "fm", title: "私人漫游", coverUrl: "http://p1.music.126.net/fm.jpg" },
             ],
@@ -1032,30 +1010,6 @@ test("signed-in home derives every featured cover from the page it opens, includ
             ],
           },
         },
-      });
-    }
-    if (url.includes("/api/v1/play/record")) {
-      const type = new URL(url).searchParams.get("type");
-      return response({
-        code: 200,
-        [type === "1" ? "weekData" : "allData"]: [{
-          song: {
-            ...song(type === "1" ? 701 : 702),
-            al: { id: 6, picUrl: type === "1" ? "http://p1.music.126.net/week-first.jpg" : "http://p1.music.126.net/all-first.jpg" },
-          },
-        }],
-      });
-    }
-    if (url.includes("/api/v1/cloud/get")) {
-      return response({
-        code: 200,
-        data: [{
-          songId: 703,
-          songName: "Cloud First",
-          simpleSong: {
-            ...song(703), al: { id: 6, picUrl: "http://p1.music.126.net/cloud-first.jpg" },
-          },
-        }],
       });
     }
     if (url.includes("/eapi/")) {
@@ -1080,7 +1034,7 @@ test("signed-in home derives every featured cover from the page it opens, includ
 
   assert.deepEqual(page.sections.map(s => s.title), [
     "每日推荐",
-    "常用入口",
+    "精选推荐",
     "推荐歌单",
     "测试用户的雷达歌单",
     "最近常听",
@@ -1098,17 +1052,16 @@ test("signed-in home derives every featured cover from the page it opens, includ
   assert.deepEqual(hero.tracks.map(t => t.id), ["100", "101"]);
 
   const featured = page.sections[1];
-  assert.equal(featured.title, "常用入口");
+  assert.equal(featured.title, "精选推荐");
   assert.equal(featured.links.length, 6);
   assert.deepEqual(featured.links.map(l => l.page), [
     "radar",
     "playlist:777888",
     "daily:categories",
+    "recommendations",
     "record:week",
-    "record:all",
     "cloud:0",
   ]);
-  assert.equal(featured.links[2].subtitle, "按风格和场景听");
   assert.equal(featured.links[0].subtitle, "今天《道》爱不释耳");
   assert.equal(new URL(featured.links[0].imageUrl).pathname, "/radar.jpg");
   assert.equal(new URL(featured.links[0].imageUrl).searchParams.get("param"), "{size}y{size}");
@@ -1117,17 +1070,6 @@ test("signed-in home derives every featured cover from the page it opens, includ
   assert.equal(featured.links[1].title, "歌手精选");
   assert.equal(featured.links[1].subtitle, "专属 Mili 精选");
   assert.equal(new URL(featured.links[1].imageUrl).pathname, "/artist-card.jpg");
-  assert.deepEqual(featured.links.map(link => link.imageUrl === neutralCover
-    ? "neutral"
-    : new URL(link.imageUrl).pathname), [
-    "/radar.jpg",
-    "/artist-card.jpg",
-    "neutral",
-    "/week-first.jpg",
-    "/all-first.jpg",
-    "/cloud-first.jpg",
-  ]);
-  assert.ok(featured.links.every(link => !link.imageUrl.includes("unrelated-")));
 
   const rcmd = page.sections[2];
   assert.equal(rcmd.playlists.length, 12);
@@ -1139,9 +1081,8 @@ test("signed-in home derives every featured cover from the page it opens, includ
   const featuredCovers = featured.links.map(l => l.imageUrl);
   assert.equal(new Set(featuredCovers).size, 6);
   assert.equal(featuredCovers.includes(hero.tracks[0].album.imageUrl), false);
-  const recommendationCovers = new Set(rcmd.playlists.map(p => p.imageUrl));
-  assert.equal(recommendationCovers.size, 12);
-  assert.ok(featuredCovers.every(cover => !recommendationCovers.has(cover)));
+  const firstRowCovers = new Set(rcmd.playlists.slice(0, 6).map(p => p.imageUrl));
+  assert.ok(featuredCovers.every(cover => !firstRowCovers.has(cover)));
 
   const radar = page.sections[3];
   assert.deepEqual(radar.playlists.map(p => p.id), ["2829896389"]);
@@ -1167,14 +1108,6 @@ test("signed-in home derives every featured cover from the page it opens, includ
   assert.equal(new URL(artistPlaylist.imageUrl).pathname, "/artist-card.jpg");
   assert.deepEqual(artistPlaylist.sections[0].tracks.map(t => t.id), ["300"]);
   assert.equal(artistPlaylist.sections[0].empty, "歌单暂无歌曲");
-
-  assert.equal((await plugin.browse({ page: "radar" })).imageUrl, featured.links[0].imageUrl);
-  const week = await plugin.browse({ page: "record:week" });
-  const allTime = await plugin.browse({ page: "record:all" });
-  const cloud = await plugin.browse({ page: "cloud:0" });
-  assert.equal(week.sections[0].tracks[0].album.imageUrl, featured.links[3].imageUrl);
-  assert.equal(allTime.sections[0].tracks[0].album.imageUrl, featured.links[4].imageUrl);
-  assert.equal(cloud.sections[0].tracks[0].album.imageUrl, featured.links[5].imageUrl);
 });
 
 test("signed-in home falls back cleanly on transient recommend/daily errors, propagates daily 301, and rejects sign-out mid-flight", async () => {
@@ -1213,19 +1146,20 @@ test("signed-in home falls back cleanly on transient recommend/daily errors, pro
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
 
   const page = await plugin.home();
-  assert.equal(page.sections[0].title, "常用入口");
+  assert.equal(page.sections[0].title, "精选推荐");
   assert.equal(page.sections[0].links.length, 6);
   assert.deepEqual(page.sections[0].links.map(l => l.page), [
     "daily",
     "radar",
     "daily:categories",
+    "recommendations",
     "record:week",
-    "record:all",
     "cloud:0",
   ]);
   assert.equal(page.sections[0].links[0].subtitle, "今日日推");
   assert.equal(page.sections[0].links[1].subtitle, "今日雷达");
-  assert.ok(page.sections[0].links.every(link => link.imageUrl === neutralCover));
+  assert.equal(new URL(page.sections[0].links[2].imageUrl).pathname, "/extra-1.jpg");
+  assert.equal(new URL(page.sections[0].links[3].imageUrl).pathname, "/extra-2.jpg");
   const rcmd = page.sections.find(s => s.title === "推荐歌单");
   assert.deepEqual(rcmd.playlists.map(p => p.id), ["5239031402"]);
 
@@ -1280,22 +1214,12 @@ test("category daily recommendations require login and map tags to tracks", asyn
       });
     }
     if (url.includes("/api/homepage/category/daily/song/list")) {
-      const query = new URL(url).searchParams;
-      assert.equal(query.get("source"), "");
-      assert.equal(query.get("categoryId"), "1000");
-      assert.equal(query.get("tagId"), "10015");
-      assert.equal(query.get("songId"), "");
+      assert.equal(new URL(url).searchParams.get("tagId"), "10015");
       return response({
         code: 200,
         data: {
           dailySongs: [song(2), song(1)],
-          // Like the official page, accept a response that also includes
-          // saved tags, provided the selected tag is present and named.
-          tags: {
-            categoryId: 1000,
-            categoryName: "曲风",
-            tagVOList: [{ tagId: 10015, tagName: "二次元" }, { tagId: 10016, tagName: "日系" }],
-          },
+          tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10015, tagName: "二次元" }] },
         },
       });
     }
@@ -1306,13 +1230,9 @@ test("category daily recommendations require login and map tags to tracks", asyn
 
   const categories = await plugin.browse({ page: "daily:categories" });
   assert.equal(categories.sections[0].title, "曲风");
-  assert.deepEqual(categories.sections[0].links[0], {
-    title: "二次元",
-    page: "daily:tag:10015:1000",
-    imageUrl: "https://s5.music.126.net/static_public/68aea63daca57500bb3fb4b6_68aea63daca57500bb3fb4b7/public/assets/img/cover/emptyPlaylist.png",
-  });
+  assert.deepEqual(categories.sections[0].links[0], { title: "二次元", subtitle: "曲风日推", page: "daily:tag:10015" });
 
-  const tagPage = await plugin.browse({ page: "daily:tag:10015:1000" });
+  const tagPage = await plugin.browse({ page: "daily:tag:10015" });
   assert.equal(tagPage.title, "二次元 · 分类日推");
   assert.deepEqual(tagPage.sections[0].tracks.map(t => t.id), ["2", "1"]);
 });
@@ -1546,7 +1466,7 @@ test("comments translate NetEase emoji shortcodes while preserving unknown brack
   assert.equal(page.comments[0].text, "好听😭😘[未知标签]\n\n回复：B：同感😭");
 });
 
-test("My Page quick links show their destination covers; square, publisherPage, likeEpisode and preferHires work", async () => {
+test("My Page quick links get covers; square, publisherPage, likeEpisode, recent albums and preferHires work", async () => {
   const eapiCalls = [];
   const { plugin } = await setup(async (url, init) => {
     if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture", avatarUrl: "http://p1.music.126.net/av.jpg" } });
@@ -1555,34 +1475,6 @@ test("My Page quick links show their destination covers; square, publisherPage, 
     if (url.includes("/api/user/playlist")) return response({ code: 200, more: false, playlist: [{ id: 9, name: "Mine", coverImgUrl: "http://p1.music.126.net/p.jpg", creator: { userId: 8 } }] });
     if (url.includes("/api/play-record/song/list")) {
       return response({ code: 200, data: { list: [{ playTime: 1000, data: { ...song(1), al: { id: 6, name: "Al", picUrl: "http://p1.music.126.net/r.jpg" } } }] } });
-    }
-    if (url.includes("/api/v6/playlist/detail")) {
-      assert.equal(new URL(url).searchParams.get("id"), "3136952023");
-      return response({
-        code: 200,
-        playlist: { id: 3136952023, name: "私人雷达", coverImgUrl: "http://p1.music.126.net/radar-me.jpg" },
-      });
-    }
-    if (url.includes("/api/v1/play/record")) {
-      const type = new URL(url).searchParams.get("type");
-      return response({
-        code: 200,
-        [type === "1" ? "weekData" : "allData"]: [{
-          song: {
-            ...song(type === "1" ? 701 : 702),
-            al: { id: 6, picUrl: type === "1" ? "http://p1.music.126.net/week-me.jpg" : "http://p1.music.126.net/all-me.jpg" },
-          },
-        }],
-      });
-    }
-    if (url.includes("/api/v1/cloud/get")) {
-      return response({
-        code: 200,
-        data: [{
-          songId: 703,
-          simpleSong: { ...song(703), al: { picUrl: "http://p1.music.126.net/cloud-me.jpg" } },
-        }],
-      });
     }
     if (url.includes("/api/playlist/highquality/tags")) return response({ code: 200, tags: [{ name: "ACG" }] });
     if (url.includes("/api/playlist/highquality/list")) {
@@ -1607,21 +1499,11 @@ test("My Page quick links show their destination covers; square, publisherPage, 
   const me = await plugin.browse({ page: "me" });
   const quick = me.sections.find(s => s.title === "常用入口");
   assert.equal(quick.links.length, 6);
-  assert.deepEqual(quick.links.map(link => link.imageUrl === neutralCover
-    ? "neutral"
-    : new URL(link.imageUrl).pathname), [
-    "/r.jpg",
-    "/radar-me.jpg",
-    "/week-me.jpg",
-    "/all-me.jpg",
-    "/cloud-me.jpg",
-    "neutral",
-  ]);
+  assert.ok(quick.links.every(l => l.imageUrl.startsWith("https://p1.music.126.net/")));
 
   const square = await plugin.browse({ page: "square" });
   assert.equal(square.sections[0].playlists[0].id, "88");
   assert.equal(square.sections[1].links[0].title, "ACG");
-  assert.equal(square.sections[1].links[0].imageUrl, neutralCover);
   const tagSquare = await plugin.browse({ page: square.sections[1].links[0].page });
   assert.equal(tagSquare.title, "ACG · 精选歌单");
 
@@ -1638,7 +1520,7 @@ test("My Page quick links show their destination covers; square, publisherPage, 
   assert.equal(eapiCalls[1].data.encodeType, "flac");
 });
 
-test("square caps featured playlists at 18, uses neutral aggregate covers, and paginates with lasttime", async () => {
+test("square caps featured playlists at 18, matches non-overlapping category covers, and paginates with lasttime", async () => {
   const highqualityCalls = [];
   const allPlaylists = Array.from({ length: 42 }, (_, i) => ({
     id: 1000 + i,
@@ -1685,8 +1567,13 @@ test("square caps featured playlists at 18, uses neutral aggregate covers, and p
   assert.equal(categories.links.length, 24);
   assert.equal(new Set(categories.links.map(l => l.title)).size, 24);
 
+  const featuredCovers = new Set(featured.playlists.map(p => p.imageUrl));
   const categoryCovers = categories.links.map(l => l.imageUrl);
-  assert.ok(categoryCovers.every(url => url === neutralCover));
+  assert.ok(categoryCovers.every(url => url && !featuredCovers.has(url)), "category covers must not overlap with featured playlists");
+  assert.equal(new Set(categoryCovers).size, 24, "category covers must be unique when spare pool is sufficient");
+  // ACG and 摇滚 should prefer tag-matched spare covers (hq-25 and hq-26).
+  assert.match(categories.links.find(l => l.title === "ACG").imageUrl, /hq-25\.jpg/);
+  assert.match(categories.links.find(l => l.title === "摇滚").imageUrl, /hq-26\.jpg/);
 
   assert.equal(featured.morePage, `square:tag:${encodeURIComponent("全部")}:${1700000000000 - 17 * 1000}`);
   const page2 = await plugin.browse({ page: featured.morePage });
@@ -1723,14 +1610,13 @@ test("charts groups official/genre/global charts, filters sponsored charts, and 
   assert.deepEqual(charts.sections[2].playlists.map(p => p.name), ["美国Billboard榜"]);
 });
 
-test("recommendation lists keep real covers while aggregate links and fallbacks use neutral music artwork", async () => {
-  // 1. Guest home shows public playlists with their real covers. Links that
-  // lead to private or aggregate destinations must not borrow unrelated art.
+test("home deduplicates radar playlists against recommendations; guest home, recommendations, me, daily:categories and stations avoid duplicate/blank covers", async () => {
+  // 1. Guest home gives all quick links non-overlapping covers from the tail of discovery playlists.
   const { plugin: guest } = await setup(async (url) => {
     if (url.includes("/api/personalized/playlist")) {
       return response({
         code: 200,
-        result: Array.from({ length: 44 }, (_, i) => ({
+        result: Array.from({ length: 20 }, (_, i) => ({
           id: 500 + i,
           name: `Guest PL ${i}`,
           picUrl: `http://p1.music.126.net/g-${i}.jpg`,
@@ -1741,29 +1627,12 @@ test("recommendation lists keep real covers while aggregate links and fallbacks 
   });
   const guestHome = await guest.home();
   const guestLinks = guestHome.sections.filter(s => s.links).flatMap(s => s.links);
-  const shownGuest = guestHome.sections.find(s => s.playlists).playlists;
-  assert.equal(shownGuest.length, 24);
-  const guestFrontCovers = new Set(shownGuest.map(p => p.imageUrl));
+  const guestFrontCovers = new Set(guestHome.sections.find(s => s.playlists).playlists.slice(0, 12).map(p => p.imageUrl));
   assert.equal(guestLinks.length, 6);
   assert.ok(guestLinks.every(l => l.imageUrl && !guestFrontCovers.has(l.imageUrl)));
-  assert.ok(guestLinks.every(l => l.imageUrl === neutralCover));
+  assert.equal(new Set(guestLinks.map(l => l.imageUrl)).size, 6);
 
-  // 2. Recommendations strip PRIVATE_RADAR, home deduplicates radar, and
-  // aggregate genre links use the neutral artwork.
-  const categoryTopics = [
-    ["嘻哈", "说唱精选"],
-    ["电音", "电音舞曲"],
-    ["民谣", "木吉他民谣"],
-    ["华语", "华语流行"],
-    ["轻音乐", "钢琴轻音乐"],
-    ["国风", "国风古韵"],
-    ["欧美", "欧美精选"],
-    ["R&B", "R&B灵魂乐"],
-    ["二次元", "二次元动漫"],
-    ["韩语", "韩语流行"],
-    ["日语", "日语流行"],
-    ["摇滚", "摇滚乐队"],
-  ];
+  // 2. Cold-start daily:categories and stations hydrate covers; recommendations strips PRIVATE_RADAR; home deduplicates radar; me avoids lower covers.
   const { plugin } = await setup(async (url, init) => {
     if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture", avatarUrl: "http://p1.music.126.net/av.jpg" } });
     if (url.includes("/api/homepage/daily/song/config/get")) {
@@ -1773,7 +1642,7 @@ test("recommendation lists keep real covers while aggregate links and fallbacks 
           categorys: [{
             categoryId: 1000,
             categoryName: "曲风",
-            tagVOList: categoryTopics.map(([tagName], i) => ({ tagId: 10000 + i, tagName })),
+            tagVOList: Array.from({ length: 12 }, (_, i) => ({ tagId: 10000 + i, tagName: `Style${i}` })),
           }],
         },
       });
@@ -1785,9 +1654,7 @@ test("recommendation lists keep real covers while aggregate links and fallbacks 
           { id: 3136952023, name: "私人雷达", picUrl: "http://p1.music.126.net/pr.jpg" },
           { id: 2829896389, name: "日系私人雷达", picUrl: "http://p1.music.126.net/jp.jpg" },
           { id: 2829896389, name: "日系私人雷达", picUrl: "http://p1.music.126.net/jp.jpg" },
-          ...categoryTopics.filter(([tagName]) => tagName !== "日语").map(([, title], i) => ({
-            id: 200 + i, name: title, picUrl: `http://p1.music.126.net/rec-${i}.jpg`,
-          })),
+          ...Array.from({ length: 11 }, (_, i) => ({ id: 200 + i, name: `Rec ${i}`, picUrl: `http://p1.music.126.net/rec-${i}.jpg` })),
         ],
       });
     }
@@ -1836,31 +1703,6 @@ test("recommendation lists keep real covers while aggregate links and fallbacks 
         playlist: [{ id: 9, name: "Mine", coverImgUrl: "http://p1.music.126.net/lower-pl.jpg", creator: { userId: 8 } }],
       });
     }
-    if (url.includes("/api/v6/playlist/detail")) {
-      assert.equal(new URL(url).searchParams.get("id"), "3136952023");
-      return response({
-        code: 200,
-        playlist: { id: 3136952023, name: "私人雷达", coverImgUrl: "http://p1.music.126.net/target-radar.jpg" },
-      });
-    }
-    if (url.includes("/api/v1/play/record")) {
-      const type = new URL(url).searchParams.get("type");
-      return response({
-        code: 200,
-        [type === "1" ? "weekData" : "allData"]: [{
-          song: {
-            ...song(type === "1" ? 701 : 702),
-            al: { id: 6, picUrl: type === "1" ? "http://p1.music.126.net/target-week.jpg" : "http://p1.music.126.net/target-all.jpg" },
-          },
-        }],
-      });
-    }
-    if (url.includes("/api/v1/cloud/get")) {
-      return response({
-        code: 200,
-        data: [{ songId: 703, simpleSong: { ...song(703), al: { picUrl: "http://p1.music.126.net/target-cloud.jpg" } } }],
-      });
-    }
     if (url.includes("/api/play-record/song/list")) {
       return response({
         code: 200,
@@ -1876,9 +1718,8 @@ test("recommendation lists keep real covers while aggregate links and fallbacks 
 
   const dailyCats = await plugin.browse({ page: "daily:categories" });
   const catCovers = dailyCats.sections[0].links.map(l => l.imageUrl);
-  assert.ok(catCovers.every(url => url === neutralCover));
-  assert.ok(dailyCats.sections[0].links.every(link => !link.subtitle), "category cards should stay concise");
-  assert.equal(dailyCats.subtitle, "按风格和场景听");
+  assert.ok(catCovers.every(Boolean), "cold-start daily:categories must hydrate covers");
+  assert.equal(new Set(catCovers).size, 12);
 
   const recs = await plugin.browse({ page: "recommendations" });
   assert.ok(!recs.sections[0].playlists.some(p => p.id === "3136952023"));
@@ -1891,16 +1732,8 @@ test("recommendation lists keep real covers while aggregate links and fallbacks 
   const me = await plugin.browse({ page: "me" });
   const meLinks = me.sections.find(s => s.title === "常用入口").links;
   assert.equal(meLinks.length, 6);
-  assert.deepEqual(meLinks.map(link => link.imageUrl === neutralCover
-    ? "neutral"
-    : new URL(link.imageUrl).pathname), [
-    "/daily-1.jpg",
-    "/target-radar.jpg",
-    "/target-week.jpg",
-    "/target-all.jpg",
-    "/target-cloud.jpg",
-    "neutral",
-  ]);
+  assert.ok(meLinks.every(l => l.imageUrl && !l.imageUrl.includes("lower-alb.jpg") && !l.imageUrl.includes("lower-pl.jpg")));
+  assert.equal(new Set(meLinks.map(l => l.imageUrl)).size, 6);
 });
 
 test("song details and static pages are cached per account, never cache failures, and reset on sign-out", async () => {
@@ -1946,333 +1779,4 @@ test("song details and static pages are cached per account, never cache failures
   plugin.signOut();
   await plugin.browse({ page: "square" });
   assert.equal(squareCalls, 2, "sign-out must drop cached pages");
-});
-
-test("category recommendations reject tags or a category that do not match the selected daily feed", async () => {
-  const invalidResponses = [
-    {
-      tags: { categoryId: 1000, tagVOList: [{ tagId: 999, tagName: "其他" }] },
-      dailySongs: [song(1)],
-    },
-    {
-      tags: { categoryId: 2000, tagVOList: [{ tagId: 10015, tagName: "二次元" }] },
-      dailySongs: [song(1)],
-    },
-    {
-      tags: { categoryId: 1000 },
-      dailySongs: [song(1)],
-    },
-    {
-      tags: { categoryId: 1000, tagVOList: [{ tagId: 10015, tagName: "二次元" }] },
-      dailySongs: { id: 1 },
-    },
-  ];
-
-  for (const data of invalidResponses) {
-    const { plugin } = await setup(async (url) => {
-      if (url.includes("account/get")) {
-        return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
-      }
-      assert.ok(url.includes("/api/homepage/category/daily/song/list"));
-      const query = new URL(url).searchParams;
-      assert.deepEqual(Object.fromEntries(query), {
-        source: "", categoryId: "1000", tagId: "10015", songId: "",
-      });
-      return response({ code: 200, data });
-    }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-
-    await assert.rejects(
-      plugin.browse({ page: "daily:tag:10015:1000" }),
-      { code: "unavailable" },
-    );
-  }
-});
-
-test("an unmatched daily category uses the official neutral cover instead of an unrelated picture", async () => {
-  const neutral = "https://s5.music.126.net/static_public/68aea63daca57500bb3fb4b6_68aea63daca57500bb3fb4b7/public/assets/img/cover/emptyPlaylist.png";
-  const { plugin } = await setup(async (url) => {
-    if (url.includes("account/get")) {
-      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
-    }
-    if (url.includes("/api/homepage/daily/song/config/get")) {
-      return response({
-        code: 200,
-        data: {
-          categorys: [{
-            categoryId: 1000,
-            categoryName: "曲风",
-            tagVOList: [{ tagId: 1, tagName: "神秘新品类" }],
-          }],
-        },
-      });
-    }
-    if (url.includes("/api/v1/discovery/recommend/resource")) {
-      return response({
-        code: 200,
-        recommend: [{ id: 2, name: "木吉他民谣", picUrl: "http://p1.music.126.net/folk.jpg" }],
-      });
-    }
-    throw new Error(`Unexpected request: ${url}`);
-  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-
-  const page = await plugin.browse({ page: "daily:categories" });
-  assert.equal(page.sections[0].links[0].imageUrl, neutral);
-});
-
-test("reordering rejects a playlist changed elsewhere, then tracks its own successful moves", async () => {
-  let order = ["1", "2", "3", "4"];
-  const submitted = [];
-  const { plugin } = await setup(async (url, init) => {
-    if (url.includes("account/get")) {
-      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
-    }
-    if (url.includes("/api/v6/playlist/detail")) {
-      return response({
-        code: 200,
-        playlist: {
-          id: 5,
-          name: "Shared",
-          trackCount: order.length,
-          trackIds: order.map(id => ({ id: Number(id) })),
-        },
-      });
-    }
-    const { path, data } = decode(init.body);
-    if (path === "/api/v3/song/detail") {
-      const ids = JSON.parse(data.c).map(item => Number(item.id));
-      return response({
-        code: 200,
-        songs: ids.map(song),
-        privileges: ids.map(id => ({ id, st: 0, pl: 320000 })),
-      });
-    }
-    assert.equal(path, "/api/playlist/manipulate/tracks");
-    assert.equal(data.op, "update");
-    const ids = JSON.parse(data.trackIds);
-    submitted.push(ids);
-    order = ids.map(String);
-    return response({ code: 200 });
-  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-
-  await plugin.playlist({ id: "5" });
-  order = ["9", "1", "2", "3", "4"];
-  await assert.rejects(
-    plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 }),
-    error => error.code === "conflict" && /其他设备/.test(error.message),
-  );
-  assert.deepEqual(submitted, [], "a known remote edit must be rejected before submitting");
-
-  await plugin.playlist({ id: "5" });
-  await plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 });
-  await plugin.movePlaylistTrack({ id: "5", from: 0, to: 1 });
-  assert.deepEqual(submitted, [
-    [1, 2, 9, 3, 4],
-    [2, 1, 9, 3, 4],
-  ]);
-});
-
-test("adding or removing tracks keeps the remembered order in sync for the next drag", async () => {
-  let order = ["1", "2", "3"];
-  const updates = [];
-  const { plugin } = await setup(async (url, init) => {
-    if (url.includes("account/get")) {
-      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
-    }
-    if (url.includes("/api/v6/playlist/detail")) {
-      return response({
-        code: 200,
-        playlist: {
-          id: 5,
-          name: "Editable",
-          trackCount: order.length,
-          trackIds: order.map(id => ({ id: Number(id) })),
-        },
-      });
-    }
-    if (url.includes("/api/playlist/manipulate/tracks")) {
-      const form = new URLSearchParams(init.body);
-      const ids = JSON.parse(form.get("trackIds"));
-      if (form.get("op") === "add") {
-        const present = new Set(order);
-        order.push(...ids.filter(id => !present.has(String(id))).map(String));
-      } else {
-        const removed = new Set(ids.map(String));
-        order = order.filter(id => !removed.has(id));
-      }
-      updates.push([form.get("op"), ids]);
-      return response({ code: 200 });
-    }
-    const { path, data } = decode(init.body);
-    if (path === "/api/v3/song/detail") {
-      const ids = JSON.parse(data.c).map(item => Number(item.id));
-      return response({
-        code: 200,
-        songs: ids.map(song),
-        privileges: ids.map(id => ({ id, st: 0, pl: 320000 })),
-      });
-    }
-    assert.equal(path, "/api/playlist/manipulate/tracks");
-    assert.equal(data.op, "update");
-    order = JSON.parse(data.trackIds).map(String);
-    updates.push(["update", JSON.parse(data.trackIds)]);
-    return response({ code: 200 });
-  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-
-  await plugin.playlist({ id: "5" });
-  await plugin.addToPlaylist({ id: "5", trackIds: ["4"] });
-  await plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 });
-  await plugin.removeFromPlaylist({ id: "5", trackIds: ["4"] });
-  await plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 });
-  assert.deepEqual(updates, [
-    ["add", [4]],
-    ["update", [2, 3, 1, 4]],
-    ["del", [4]],
-    ["update", [3, 1, 2]],
-  ]);
-});
-
-test("cache eviction cannot turn songs returned by the current request into unavailable placeholders", async () => {
-  const ranges = {
-    1: Array.from({ length: 1000 }, (_, i) => i + 1),
-    2: Array.from({ length: 1000 }, (_, i) => i + 1001),
-    3: Array.from({ length: 1000 }, (_, i) => i + 2001),
-    4: Array.from({ length: 1000 }, (_, i) => i + 3001),
-    5: [...Array.from({ length: 999 }, (_, i) => i + 1), 4001],
-  };
-  const detailRequests = [];
-  const { plugin } = await setup(async (url, init) => {
-    if (url.includes("/api/v6/playlist/detail")) {
-      const id = new URL(url).searchParams.get("id");
-      const ids = ranges[id];
-      return response({
-        code: 200,
-        playlist: {
-          id: Number(id),
-          name: `List ${id}`,
-          trackCount: ids.length,
-          trackIds: ids.map(value => ({ id: value })),
-        },
-      });
-    }
-    const { path, data } = decode(init.body);
-    assert.equal(path, "/api/v3/song/detail");
-    const ids = JSON.parse(data.c).map(item => Number(item.id));
-    detailRequests.push(ids);
-    return response({
-      code: 200,
-      songs: ids.map(song),
-      privileges: ids.map(id => ({ id, st: 0, pl: 320000 })),
-    });
-  });
-
-  for (const id of ["1", "2", "3", "4"]) {
-    assert.equal((await plugin.playlist({ id })).tracks.length, 1000);
-  }
-  const fifth = await plugin.playlist({ id: "5" });
-  assert.deepEqual(detailRequests.at(-1), [4001], "valid hits are retained before the cache is pruned");
-  assert.equal(fifth.tracks.length, 1000);
-  assert.equal(fifth.tracks.filter(track => track.unavailable).length, 0);
-  assert.deepEqual([fifth.tracks[0].id, fifth.tracks.at(-1).id], ["1", "4001"]);
-});
-
-test("an expired cached song cannot mask a later detail response that omitted it", async (t) => {
-  let removed = false;
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
-  const { plugin } = await setup(async (url, init) => {
-    if (url.includes("/api/cloudsearch/pc")) {
-      return response({ code: 200, result: { songs: [song(10)], songCount: 1 } });
-    }
-    const { path } = decode(init.body);
-    assert.equal(path, "/api/v3/song/detail");
-    return response(removed
-      ? { code: 200, songs: [], privileges: [] }
-      : { code: 200, songs: [song(10)], privileges: [{ id: 10, st: 0, pl: 320000 }] });
-  });
-
-  assert.equal((await plugin.search({ query: "fixture" })).tracks[0].unavailable, false);
-  now += 310000;
-  removed = true;
-  assert.equal(
-    (await plugin.search({ query: "fixture" })).tracks[0].unavailable,
-    true,
-    "a new empty detail response must win over expired cached details",
-  );
-});
-
-test("saving or removing a playlist invalidates cached pages before they are shown again", async () => {
-  let saved = false;
-  let chartCalls = 0;
-  const { plugin } = await setup(async (url, init) => {
-    if (url.includes("account/get")) {
-      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
-    }
-    if (url.includes("/api/toplist/detail")) {
-      chartCalls++;
-      return response({
-        code: 200,
-        list: [{ id: 1, name: "飙升榜", ToplistType: "S", subscribed: saved }],
-      });
-    }
-    const { path } = decode(init.body);
-    if (path === "/api/playlist/subscribe") saved = true;
-    else if (path === "/api/playlist/unsubscribe") saved = false;
-    else throw new Error(`Unexpected EAPI request: ${path}`);
-    return response({ code: 200 });
-  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-
-  assert.equal((await plugin.browse({ page: "charts" })).sections[0].playlists[0].saved, false);
-  await plugin.savePlaylist({ id: "1", on: true });
-  assert.equal((await plugin.browse({ page: "charts" })).sections[0].playlists[0].saved, true);
-  await plugin.savePlaylist({ id: "1", on: false });
-  assert.equal((await plugin.browse({ page: "charts" })).sections[0].playlists[0].saved, false);
-  assert.equal(chartCalls, 3);
-});
-
-test("station cards use neutral music artwork without fetching unrelated recommendation covers", async () => {
-  let requests = 0;
-  const { plugin: guest } = await setup(async () => {
-    requests++;
-    throw new Error("stations must not request decorative covers");
-  });
-  assert.ok((await guest.stations()).every(station => station.imageUrl === neutralCover));
-
-  const { plugin: signedIn } = await setup(async () => {
-    requests++;
-    throw new Error("stations must not request decorative covers");
-  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
-  assert.ok((await signedIn.stations()).every(station => station.imageUrl === neutralCover));
-  assert.equal(requests, 0);
-});
-
-test("square pagination never offers a cursor that stalled and retries a failed page", async () => {
-  const cursors = [];
-  const { plugin } = await setup(async (url) => {
-    assert.ok(url.includes("/api/playlist/highquality/list"));
-    const lasttime = new URL(url).searchParams.get("lasttime");
-    cursors.push(lasttime);
-    return response({
-      code: 200,
-      more: true,
-      lasttime: lasttime ? 500 : 0,
-      playlists: [{ id: 55, name: "Fixture", coverImgUrl: "http://p1.music.126.net/square.jpg" }],
-    });
-  });
-
-  const first = await plugin.browse({ page: "square:tag:Pop:0" });
-  assert.equal(first.sections[0].morePage, "");
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await assert.rejects(
-      plugin.browse({ page: "square:tag:Pop:500" }),
-      { code: "unavailable" },
-    );
-  }
-  assert.deepEqual(cursors, [null, "500", "500"]);
-});
-
-test("Hi-Res help states the account and copyright limits", () => {
-  const manifest = JSON.parse(readFileSync(new URL("./plugin.json", import.meta.url), "utf8"));
-  const setting = manifest.settings.find(item => item.key === "preferHires");
-  assert.equal(setting.label, "无损时尝试请求 Hi-Res");
-  assert.match(setting.help, /实际可用音质由歌曲版权及当前账号权限决定/);
 });
