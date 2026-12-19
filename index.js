@@ -576,6 +576,18 @@ async function discoveryPlaylists(activeSession = currentSession()) {
   return playlists;
 }
 
+async function dailyRecommendTracks(activeSession, generation) {
+  const data = await request("/api/v3/discovery/recommend/songs", {}, { session: activeSession });
+  checkAccountSession(activeSession, generation);
+  const songs = data.data?.dailySongs || [];
+  if (!songs.length) return [];
+  const tracks = (await songDetails(songs.map(song => song.id), songs, {
+    session: activeSession, keepSession: true,
+  })).map(toTrack);
+  checkAccountSession(activeSession, generation);
+  return tracks;
+}
+
 async function personalizedRecommendPlaylists(activeSession, generation) {
   const data = await request("/api/v1/discovery/recommend/resource", {}, { session: activeSession });
   checkAccountSession(activeSession, generation);
@@ -619,14 +631,16 @@ async function fetchHomeBatch(activeSession, generation) {
     similarSection: null,
     fallbackPlaylists: [],
     recentSection: null,
-    dailyCards: {},
+    dailyCards: { extraCovers: [] },
   };
 
   const customize = batch["/api/pc/customize/block/page"];
   if (Number(customize?.code) === 200) {
     const blocks = customize.data?.blocks || [];
     const radar = blocks.find(block => block?.code === "CUSTOMIZE_PLAYLIST_MGC") || blocks[0];
-    const playlists = (radar?.creatives || []).map(toHomePlaylist).filter(Boolean);
+    const playlists = (radar?.creatives || [])
+      .map(toHomePlaylist)
+      .filter(item => item && item.id !== PRIVATE_RADAR);
     if (playlists.length) {
       result.radarSection = { title: radar.uiElement?.mainTitle?.title || "雷达歌单", playlists };
     }
@@ -642,12 +656,12 @@ async function fetchHomeBatch(activeSession, generation) {
         .filter(item => item && item.id !== PRIVATE_RADAR);
     }
     const styleBlock = blocks.find(block => block?.blockCode === "HOMEPAGE_BLOCK_STYLE_RCMD");
-    const styleTracks = toHomeTracks(styleBlock);
+    const styleTracks = toHomeTracks(styleBlock).slice(0, 6);
     if (styleTracks.length) {
       result.styleSection = { title: styleBlock.uiElement?.subTitle?.title || "猜你喜欢的单曲", tracks: styleTracks };
     }
     const similarBlock = blocks.find(block => block?.blockCode === "HOMEPAGE_BLOCK_RED_SIMILAR_SONG");
-    const similarTracks = toHomeTracks(similarBlock);
+    const similarTracks = toHomeTracks(similarBlock).slice(0, 6);
     if (similarTracks.length) {
       result.similarSection = { title: similarBlock.uiElement?.subTitle?.title || "根据你喜爱的歌曲推荐", tracks: similarTracks };
     }
@@ -656,10 +670,24 @@ async function fetchHomeBatch(activeSession, generation) {
   const daily = batch["/api/pc/daily/rcmd/block"];
   if (Number(daily?.code) === 200) {
     for (const item of daily.data?.items || []) {
+      const cover = artworkURL(item?.coverUrl);
       if (item?.moduleType === "daily_song_rec" && !result.dailyCards.daily) {
-        result.dailyCards.daily = { subtitle: item.title || "", imageUrl: artworkURL(item.coverUrl) };
+        result.dailyCards.daily = { subtitle: item.title || "", imageUrl: cover };
       } else if (item?.moduleType === "radar" && !result.dailyCards.radar) {
-        result.dailyCards.radar = { subtitle: item.title || "", imageUrl: artworkURL(item.coverUrl) };
+        result.dailyCards.radar = { subtitle: item.title || "", imageUrl: cover };
+      } else if (item?.moduleType === "artist_playlist" && !result.dailyCards.artist) {
+        const id = validNumericID(item.resourceId);
+        if (id) {
+          result.dailyCards.artist = {
+            id,
+            title: item.coverText || item.title || "歌手精选",
+            subtitle: item.title || "专属歌手精选歌单",
+            imageUrl: cover,
+          };
+        }
+      }
+      if (cover && ["user_like", "fm", "artist_playlist"].includes(item?.moduleType)) {
+        result.dailyCards.extraCovers.push(cover);
       }
     }
   }
@@ -740,15 +768,17 @@ export async function home() {
     };
   }
 
-  const [recommendResult, batchResult] = await Promise.allSettled([
+  const [dailyResult, recommendResult, batchResult] = await Promise.allSettled([
+    dailyRecommendTracks(activeSession, generation),
     personalizedRecommendPlaylists(activeSession, generation),
     fetchHomeBatch(activeSession, generation),
   ]);
-  for (const outcome of [recommendResult, batchResult]) {
+  for (const outcome of [dailyResult, recommendResult, batchResult]) {
     if (outcome.status === "rejected" && outcome.reason?.code === "signIn") throw outcome.reason;
   }
   checkAccountSession(activeSession, generation);
 
+  const dailyTracks = dailyResult.status === "fulfilled" ? dailyResult.value : [];
   const batch = batchResult.status === "fulfilled" ? batchResult.value : null;
   const personalized = recommendResult.status === "fulfilled" && recommendResult.value.length
     ? recommendResult.value
@@ -756,11 +786,18 @@ export async function home() {
 
   let recommendations;
   if (personalized.length) {
-    discoveryCovers = [
+    discoveryCovers = [...new Set([
       ...personalized.map(item => item.imageUrl),
       ...(batch?.radarSection?.playlists || []).map(item => item.imageUrl),
-    ].filter(Boolean);
-    recommendations = { title: "推荐歌单", playlists: personalized, morePage: "recommendations" };
+      ...dailyTracks.map(track => track.album?.imageUrl),
+      ...(batch?.styleSection?.tracks || []).map(track => track.album?.imageUrl),
+      ...(batch?.similarSection?.tracks || []).map(track => track.album?.imageUrl),
+    ].filter(Boolean))];
+    recommendations = {
+      title: "推荐歌单",
+      playlists: personalized.slice(0, 12),
+      morePage: "recommendations",
+    };
   } else {
     recommendations = await discoverySection(activeSession);
     checkAccountSession(activeSession, generation);
@@ -768,27 +805,68 @@ export async function home() {
 
   const dailyCard = batch?.dailyCards?.daily;
   const radarCard = batch?.dailyCards?.radar;
-  const sections = [
-    { title: "为你推荐", links: [
-      { title: "每日推荐", subtitle: dailyCard?.subtitle || "每天更新，为你推荐好音乐", page: "daily", imageUrl: dailyCard?.imageUrl || discoveryCover(0) },
-      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: radarCard?.imageUrl || discoveryCover(1) },
-      { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: discoveryCover(2) },
-      { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories", imageUrl: discoveryCover(3) },
-    ] },
+  const artistCard = batch?.dailyCards?.artist;
+  const usedLinkCovers = new Set([
+    dailyTracks[0]?.album?.imageUrl,
+    ...personalized.slice(0, 6).map(item => item.imageUrl),
+    dailyCard?.imageUrl,
+    radarCard?.imageUrl,
+    artistCard?.imageUrl,
+  ].filter(Boolean));
+  const linkCoverPool = [
+    ...personalized.slice(6).map(item => item.imageUrl),
+    ...(batch?.dailyCards?.extraCovers || []),
+    ...(batch?.styleSection?.tracks || []).map(t => t.album?.imageUrl),
+    ...(batch?.similarSection?.tracks || []).map(t => t.album?.imageUrl),
+    ...(batch?.radarSection?.playlists || []).map(p => p.imageUrl),
+  ].filter(Boolean);
+  let linkCoverFallback = 0;
+  const pickLinkCover = () => {
+    for (const candidate of linkCoverPool) {
+      if (!usedLinkCovers.has(candidate)) {
+        usedLinkCovers.add(candidate);
+        return candidate;
+      }
+    }
+    return discoveryCover(linkCoverFallback++);
+  };
+
+  const featuredLinks = dailyTracks.length
+    ? [
+      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: radarCard?.imageUrl || pickLinkCover() },
+      artistCard?.id
+        ? { title: artistCard.title, subtitle: artistCard.subtitle, page: `playlist:${artistCard.id}`, imageUrl: artistCard.imageUrl || pickLinkCover() }
+        : { title: "排行榜", subtitle: "网易云官方榜单", page: "charts", imageUrl: pickLinkCover() },
+      { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories", imageUrl: pickLinkCover() },
+      { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: pickLinkCover() },
+      { title: "听歌排行", subtitle: "最近一周常听", page: "record:week", imageUrl: pickLinkCover() },
+      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: pickLinkCover() },
+    ]
+    : [
+      { title: "每日推荐", subtitle: dailyCard?.subtitle || "每天更新，为你推荐好音乐", page: "daily", imageUrl: dailyCard?.imageUrl || pickLinkCover() },
+      { title: "私人雷达", subtitle: radarCard?.subtitle || "发现属于你的音乐", page: "radar", imageUrl: radarCard?.imageUrl || pickLinkCover() },
+      { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories", imageUrl: pickLinkCover() },
+      { title: "个性化歌单", subtitle: "网易云为你推荐的歌单", page: "recommendations", imageUrl: pickLinkCover() },
+      { title: "听歌排行", subtitle: "最近一周常听", page: "record:week", imageUrl: pickLinkCover() },
+      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: pickLinkCover() },
+    ];
+
+  const sections = [];
+  if (dailyTracks.length) {
+    sections.push({
+      title: "每日推荐",
+      pageTitle: "每日推荐",
+      subtitle: dailyCard?.subtitle || "每天更新，根据你的听歌口味精选",
+      tracks: dailyTracks,
+    });
+  }
+  sections.push(
+    { title: "精选推荐", links: featuredLinks },
     recommendations,
-  ];
+  );
   if (batch?.radarSection) sections.push(batch.radarSection);
   if (batch?.recentSection) sections.push(batch.recentSection);
   if (batch?.recentAlbumSection) sections.push(batch.recentAlbumSection);
-  sections.push(
-    { title: "私人漫游", stations: stationList() },
-    { title: "我的音乐", links: [
-      { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent", imageUrl: discoveryCover(4) },
-      { title: "最近一周", subtitle: "听歌排行", page: "record:week", imageUrl: discoveryCover(5) },
-      { title: "所有时间", subtitle: "听歌排行", page: "record:all", imageUrl: discoveryCover(6) },
-      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: discoveryCover(7) },
-    ] },
-  );
   if (batch?.styleSection) sections.push(batch.styleSection);
   if (batch?.similarSection) sections.push(batch.similarSection);
   return {
@@ -1036,6 +1114,16 @@ export async function browse({ page }) {
     return {
       title: tagName ? `${tagName} · 分类日推` : "分类日推",
       sections: [{ tracks, empty: "暂时没有该分类的每日推荐" }],
+    };
+  }
+  if (/^playlist:\d+$/.test(page)) {
+    const pl = await playlist({ id: page.slice(9) });
+    return {
+      title: pl.name,
+      subtitle: pl.owner || "精选歌单",
+      description: pl.description,
+      imageUrl: pl.imageUrl,
+      sections: [{ tracks: pl.tracks, empty: "歌单暂无歌曲" }],
     };
   }
   if (page === "recommendations") {

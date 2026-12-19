@@ -888,16 +888,57 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
   }
 });
 
-test("signed-in home loads personalized playlists, radar, tracks, recent playlists and dynamic cards", async () => {
+test("signed-in home loads hero daily tracks, 6-card featured links without duplicate covers, and capped deduplicated sections", async () => {
   const watermarkCover = "http://p1.music.126.net/radar.jpg?imageView=1&thumbnail=800y800%7Cwatermark&type=1";
+  const personalizedItems = Array.from({ length: 14 }, (_, i) => ({
+    id: 6725424330 + i,
+    name: `精选歌单 ${i + 1}`,
+    picUrl: `http://p1.music.126.net/p-${i + 1}.jpg`,
+    copywriter: i === 0 ? "最近常听" : "",
+  }));
+  const makeHomeSong = (id, name, picUrl, pl = 320000) => ({
+    resources: [{
+      resourceExtInfo: {
+        songData: { id, name, artists: [{ id: 1, name: "Artist" }], album: { id: 2, name: "Album", picUrl }, duration: 210000 },
+        songPrivilege: { id, st: 0, pl },
+      },
+    }],
+  });
   let seenBatchForm = null;
   const { plugin } = await setup(async (url, init) => {
+    if (url.includes("/api/v3/discovery/recommend/songs")) {
+      return response({
+        code: 200,
+        data: {
+          dailySongs: [
+            { ...song(100), name: "Daily Hero", al: { id: 100, name: "Hero Album", picUrl: "http://p1.music.126.net/hero.jpg" } },
+            { ...song(101), name: "Daily Second", al: { id: 101, name: "Second Album", picUrl: "http://p1.music.126.net/daily2.jpg" } },
+          ],
+        },
+      });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      assert.equal(new URL(url).searchParams.get("id"), "777888");
+      return response({
+        code: 200,
+        playlist: {
+          id: 777888,
+          name: "Mili 精选",
+          description: "专属歌手精选合集",
+          coverImgUrl: "http://p1.music.126.net/artist-card.jpg",
+          creator: { nickname: "网易云音乐" },
+          trackCount: 1,
+          trackIds: [{ id: 300 }],
+          tracks: [song(300)],
+        },
+      });
+    }
     if (url.includes("/api/v1/discovery/recommend/resource")) {
       return response({
         code: 200,
         recommend: [
           { id: 3136952023, name: "私人雷达", picUrl: "http://p1.music.126.net/radar.jpg" },
-          { id: 6725424330, name: "电子合成器浪潮", picUrl: "http://p1.music.126.net/synth.jpg", copywriter: "最近常听" },
+          ...personalizedItems,
         ],
       });
     }
@@ -911,10 +952,16 @@ test("signed-in home loads personalized playlists, radar, tracks, recent playlis
             blocks: [{
               code: "CUSTOMIZE_PLAYLIST_MGC",
               uiElement: { mainTitle: { title: "测试用户的雷达歌单" } },
-              creatives: [{
-                uiElement: { mainTitle: { title: "日系私人雷达" }, images: [{ imageUrl: watermarkCover }] },
-                resources: [{ resourceId: "2829896389" }],
-              }],
+              creatives: [
+                {
+                  uiElement: { mainTitle: { title: "私人雷达" }, images: [{ imageUrl: watermarkCover }] },
+                  resources: [{ resourceId: "3136952023" }],
+                },
+                {
+                  uiElement: { mainTitle: { title: "日系私人雷达" }, images: [{ imageUrl: watermarkCover }] },
+                  resources: [{ resourceId: "2829896389" }],
+                },
+              ],
             }],
           },
         },
@@ -925,26 +972,18 @@ test("signed-in home loads personalized playlists, radar, tracks, recent playlis
               {
                 blockCode: "HOMEPAGE_BLOCK_STYLE_RCMD",
                 uiElement: { subTitle: { title: "不可错过的精选ACG" } },
-                creatives: [{
-                  resources: [{
-                    resourceExtInfo: {
-                      songData: { id: 3457169400, name: "City Blue", artists: [{ id: 1, name: "Mili" }], album: { id: 2, name: "City Blue", picUrl: "http://p2.music.126.net/city.jpg" }, duration: 210000 },
-                      songPrivilege: { id: 3457169400, st: 0, pl: 320000 },
-                    },
-                  }],
-                }],
+                creatives: [
+                  makeHomeSong(3457169400, "City Blue", "http://p2.music.126.net/city.jpg", 320000),
+                  ...Array.from({ length: 7 }, (_, i) => makeHomeSong(4000 + i, `Style ${i}`, `http://p2.music.126.net/style-${i}.jpg`)),
+                ],
               },
               {
                 blockCode: "HOMEPAGE_BLOCK_RED_SIMILAR_SONG",
                 uiElement: { subTitle: { title: "根据你喜爱的歌曲推荐" } },
-                creatives: [{
-                  resources: [{
-                    resourceExtInfo: {
-                      songData: { id: 496902086, name: "君の銀の庭", artists: [{ id: 3, name: "Kalafina" }], album: { id: 4, name: "Album" }, duration: 300000 },
-                      songPrivilege: { id: 496902086, st: 0, pl: 0 },
-                    },
-                  }],
-                }],
+                creatives: [
+                  makeHomeSong(496902086, "君の銀の庭", "http://p2.music.126.net/sim-0.jpg", 0),
+                  ...Array.from({ length: 7 }, (_, i) => makeHomeSong(5000 + i, `Similar ${i}`, `http://p2.music.126.net/sim-${i + 1}.jpg`)),
+                ],
               },
             ],
           },
@@ -955,6 +994,9 @@ test("signed-in home loads personalized playlists, radar, tracks, recent playlis
             items: [
               { moduleType: "daily_song_rec", title: "每日推荐 | 从「少女人形の見た夢」听起", coverUrl: "http://p1.music.126.net/daily.jpg" },
               { moduleType: "radar", title: "今天《道》爱不释耳", coverUrl: watermarkCover },
+              { moduleType: "artist_playlist", resourceId: "777888", coverText: "歌手精选", title: "专属 Mili 精选", coverUrl: "http://p1.music.126.net/artist-card.jpg" },
+              { moduleType: "user_like", title: "我喜欢的音乐", coverUrl: "http://p1.music.126.net/user-like.jpg" },
+              { moduleType: "fm", title: "私人漫游", coverUrl: "http://p1.music.126.net/fm.jpg" },
             ],
           },
         },
@@ -970,6 +1012,18 @@ test("signed-in home loads personalized playlists, radar, tracks, recent playlis
         },
       });
     }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      const ids = JSON.parse(data.c).map(entry => entry.id);
+      return response({
+        code: 200,
+        songs: ids.map(id => id === 100
+          ? { ...song(100), name: "Daily Hero", al: { id: 100, name: "Hero Album", picUrl: "http://p1.music.126.net/hero.jpg" } }
+          : song(id)),
+        privileges: ids.map(id => ({ id, st: 0, pl: 320000 })),
+      });
+    }
     throw new Error(`Unexpected request: ${url}`);
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: { id: "8", name: "Fixture" } });
 
@@ -978,38 +1032,87 @@ test("signed-in home loads personalized playlists, radar, tracks, recent playlis
   const dailyArg = JSON.parse(seenBatchForm.get("/api/pc/daily/rcmd/block"));
   assert.match(dailyArg.clientTime, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
 
-  const forYou = page.sections.find(s => s.title === "为你推荐");
-  assert.equal(forYou.links[0].subtitle, "每日推荐 | 从「少女人形の見た夢」听起");
-  assert.equal(forYou.links[1].subtitle, "今天《道》爱不释耳");
-  assert.equal(new URL(forYou.links[1].imageUrl).pathname, "/radar.jpg");
-  assert.equal(new URL(forYou.links[1].imageUrl).searchParams.get("param"), "{size}y{size}");
-  assert.equal(new URL(forYou.links[1].imageUrl).searchParams.has("imageView"), false);
-  assert.equal(new URL(forYou.links[1].imageUrl).searchParams.has("watermark"), false);
-  assert.ok(forYou.links.some(l => l.page === "daily:categories"));
+  assert.deepEqual(page.sections.map(s => s.title), [
+    "每日推荐",
+    "精选推荐",
+    "推荐歌单",
+    "测试用户的雷达歌单",
+    "最近常听",
+    "最近常听的专辑",
+    "不可错过的精选ACG",
+    "根据你喜爱的歌曲推荐",
+  ]);
+  assert.equal(page.sections.some(s => s.title === "私人漫游" || s.title === "我的音乐"), false);
 
-  const rcmd = page.sections.find(s => s.title === "推荐歌单");
-  assert.deepEqual(rcmd.playlists.map(p => p.id), ["6725424330"]);
+  const hero = page.sections[0];
+  assert.equal(hero.title, "每日推荐");
+  assert.equal(hero.pageTitle, "每日推荐");
+  assert.equal(hero.subtitle, "每日推荐 | 从「少女人形の見た夢」听起");
+  assert.equal(hero.morePage, undefined);
+  assert.deepEqual(hero.tracks.map(t => t.id), ["100", "101"]);
+
+  const featured = page.sections[1];
+  assert.equal(featured.title, "精选推荐");
+  assert.equal(featured.links.length, 6);
+  assert.deepEqual(featured.links.map(l => l.page), [
+    "radar",
+    "playlist:777888",
+    "daily:categories",
+    "recommendations",
+    "record:week",
+    "cloud:0",
+  ]);
+  assert.equal(featured.links[0].subtitle, "今天《道》爱不释耳");
+  assert.equal(new URL(featured.links[0].imageUrl).pathname, "/radar.jpg");
+  assert.equal(new URL(featured.links[0].imageUrl).searchParams.get("param"), "{size}y{size}");
+  assert.equal(new URL(featured.links[0].imageUrl).searchParams.has("imageView"), false);
+  assert.equal(new URL(featured.links[0].imageUrl).searchParams.has("watermark"), false);
+  assert.equal(featured.links[1].title, "歌手精选");
+  assert.equal(featured.links[1].subtitle, "专属 Mili 精选");
+  assert.equal(new URL(featured.links[1].imageUrl).pathname, "/artist-card.jpg");
+
+  const rcmd = page.sections[2];
+  assert.equal(rcmd.playlists.length, 12);
+  assert.equal(rcmd.playlists[0].id, "6725424330");
   assert.equal(rcmd.playlists[0].description, "最近常听");
+  assert.equal(rcmd.playlists.some(p => p.id === "3136952023"), false);
   assert.equal(rcmd.morePage, "recommendations");
 
-  const radar = page.sections.find(s => s.title === "测试用户的雷达歌单");
+  const featuredCovers = featured.links.map(l => l.imageUrl);
+  assert.equal(new Set(featuredCovers).size, 6);
+  assert.equal(featuredCovers.includes(hero.tracks[0].album.imageUrl), false);
+  const firstRowCovers = new Set(rcmd.playlists.slice(0, 6).map(p => p.imageUrl));
+  assert.ok(featuredCovers.every(cover => !firstRowCovers.has(cover)));
+
+  const radar = page.sections[3];
   assert.deepEqual(radar.playlists.map(p => p.id), ["2829896389"]);
   assert.equal(new URL(radar.playlists[0].imageUrl).pathname, "/radar.jpg");
   assert.equal(new URL(radar.playlists[0].imageUrl).searchParams.get("param"), "{size}y{size}");
   assert.equal(new URL(radar.playlists[0].imageUrl).searchParams.has("imageView"), false);
 
-  const recent = page.sections.find(s => s.title === "最近常听");
+  const recent = page.sections[4];
   assert.deepEqual(recent.playlists.map(p => p.id), ["2953138257"]);
 
-  const style = page.sections.find(s => s.title === "不可错过的精选ACG");
-  assert.deepEqual(style.tracks.map(t => [t.id, t.unavailable]), [["3457169400", false]]);
+  const style = page.sections[6];
+  assert.equal(style.tracks.length, 6);
+  assert.deepEqual([style.tracks[0].id, style.tracks[0].unavailable], ["3457169400", false]);
 
-  const similar = page.sections.find(s => s.title === "根据你喜爱的歌曲推荐");
-  assert.deepEqual(similar.tracks.map(t => [t.id, t.unavailable]), [["496902086", true]]);
+  const similar = page.sections[7];
+  assert.equal(similar.tracks.length, 6);
+  assert.deepEqual([similar.tracks[0].id, similar.tracks[0].unavailable], ["496902086", true]);
+
+  const artistPlaylist = await plugin.browse({ page: "playlist:777888" });
+  assert.equal(artistPlaylist.title, "Mili 精选");
+  assert.equal(artistPlaylist.subtitle, "网易云音乐");
+  assert.equal(artistPlaylist.description, "专属歌手精选合集");
+  assert.equal(new URL(artistPlaylist.imageUrl).pathname, "/artist-card.jpg");
+  assert.deepEqual(artistPlaylist.sections[0].tracks.map(t => t.id), ["300"]);
+  assert.equal(artistPlaylist.sections[0].empty, "歌单暂无歌曲");
 });
 
-test("signed-in home falls back cleanly on transient recommend errors and rejects sign-out mid-flight", async () => {
+test("signed-in home falls back cleanly on transient recommend/daily errors, propagates daily 301, and rejects sign-out mid-flight", async () => {
   const { plugin } = await setup(async (url) => {
+    if (url.includes("/api/v3/discovery/recommend/songs")) return { ok: false, status: 500 };
     if (url.includes("/api/v1/discovery/recommend/resource")) return { ok: false, status: 500 };
     if (url.includes("/api/batch")) {
       return response({
@@ -1026,14 +1129,62 @@ test("signed-in home falls back cleanly on transient recommend errors and reject
             }],
           },
         },
+        "/api/pc/daily/rcmd/block": {
+          code: 200,
+          data: {
+            items: [
+              { moduleType: "daily_song_rec", title: "今日日推", coverUrl: "http://p1.music.126.net/d.jpg" },
+              { moduleType: "radar", title: "今日雷达", coverUrl: "http://p1.music.126.net/r.jpg" },
+              { moduleType: "user_like", title: "红心", coverUrl: "http://p1.music.126.net/extra-1.jpg" },
+              { moduleType: "fm", title: "漫游", coverUrl: "http://p1.music.126.net/extra-2.jpg" },
+            ],
+          },
+        },
       });
     }
     throw new Error(`Unexpected request: ${url}`);
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
 
   const page = await plugin.home();
+  assert.equal(page.sections[0].title, "精选推荐");
+  assert.equal(page.sections[0].links.length, 6);
+  assert.deepEqual(page.sections[0].links.map(l => l.page), [
+    "daily",
+    "radar",
+    "daily:categories",
+    "recommendations",
+    "record:week",
+    "cloud:0",
+  ]);
+  assert.equal(page.sections[0].links[0].subtitle, "今日日推");
+  assert.equal(page.sections[0].links[1].subtitle, "今日雷达");
+  assert.equal(new URL(page.sections[0].links[2].imageUrl).pathname, "/extra-1.jpg");
+  assert.equal(new URL(page.sections[0].links[3].imageUrl).pathname, "/extra-2.jpg");
   const rcmd = page.sections.find(s => s.title === "推荐歌单");
   assert.deepEqual(rcmd.playlists.map(p => p.id), ["5239031402"]);
+
+  const { plugin: noArtist } = await setup(async (url, init) => {
+    if (url.includes("/api/v3/discovery/recommend/songs")) {
+      return response({ code: 200, data: { dailySongs: [song(1)] } });
+    }
+    if (url.includes("/api/v1/discovery/recommend/resource")) return response({ code: 200, recommend: [] });
+    if (url.includes("/api/batch")) return response({ code: 200 });
+    if (url.includes("/api/personalized/playlist")) return response({ code: 200, result: [] });
+    const { path } = decode(init.body);
+    assert.equal(path, "/api/v3/song/detail");
+    return response({ code: 200, songs: [song(1)], privileges: [{ id: 1, st: 0, pl: 320000 }] });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+  const noArtistPage = await noArtist.home();
+  assert.equal(noArtistPage.sections[0].title, "每日推荐");
+  assert.equal(noArtistPage.sections[1].links[1].page, "charts");
+  assert.equal(noArtistPage.sections[1].links[1].title, "排行榜");
+
+  const { plugin: expired, storage } = await setup(async (url) => {
+    if (url.includes("/api/v3/discovery/recommend/songs")) return response({ code: 301 });
+    return response({ code: 200, recommend: [] });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+  await assert.rejects(expired.home(), { code: "signIn" });
+  assert.equal(storage.has("session"), false);
 
   let release;
   const gate = new Promise(resolve => { release = resolve; });
