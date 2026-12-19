@@ -488,7 +488,7 @@ export async function recent() {
   const activeSession = currentSession();
   const generation = epoch;
   if (!activeSession.cookies.MUSIC_U) return [];
-  const data = await request("/api/play-record/song/list", { limit: 50 }, {
+  const data = await request("/api/play-record/song/list", { limit: 100 }, {
     session: activeSession, keepSession: true,
   });
   checkAccountSession(activeSession, generation);
@@ -858,7 +858,11 @@ export async function browse({ page }) {
   if (page === "recent") {
     await requireAccount();
     const tracks = await recent();
-    return { title: "最近播放", sections: [{ tracks, empty: "暂无最近播放记录" }] };
+    return {
+      title: "最近播放",
+      subtitle: tracks.length ? `最近听过的 ${tracks.length} 首歌曲` : "网易云音乐",
+      sections: [{ tracks, empty: "暂无最近播放记录" }],
+    };
   }
   if (/^cloud:\d+$/.test(page)) {
     await requireAccount();
