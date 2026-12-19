@@ -46,7 +46,7 @@ The unexposed heart-mode candidate is adapted from `HeartMode` in
 uses NetEase's intelligence endpoint; live continuation and account validation
 remain pending, so the candidate is not listed in the plugin's navigation.
 
-Fork enhancements in https://github.com/MiohalationM/mygo-music-netease (based
+Enhancements in https://github.com/MiohalationM/mygo-music-cloudmusic (based
 on https://github.com/sogud/mygo-music-netease at `cf74b62` / `v0.1.15`,
 AGPL-3.0-only), made on 2026-12-20:
 - Added signed-in personalized discovery home, batch personalized blocks,
