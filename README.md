@@ -2,7 +2,7 @@
 
 面向 [MyGo Music](https://github.com/egoist/mygo-music)（`0.1.21+`）的网易云音乐插件，开箱即用，无需额外搭建后端服务。
 
-本项目基于 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（`v0.1.15`，AGPL-3.0）继续完善官方接口适配，完整保留上游提交历史与署名，通用改进也已回馈上游（[PR #36](https://github.com/sogud/mygo-music-netease/pull/36)、[PR #37](https://github.com/sogud/mygo-music-netease/pull/37)）。插件使用独立 ID（`cloudmusic`），可与原版 `netease` 插件共存，互不覆盖。
+本项目基于 [`sogud/mygo-music-netease`](https://github.com/sogud/mygo-music-netease)（`v0.1.15`，AGPL-3.0）继续完善官方接口适配，完整保留上游提交历史与署名。插件使用独立 ID（`cloudmusic`），可与原版 `netease` 插件共存，互不覆盖。
 
 ## 安装
 
