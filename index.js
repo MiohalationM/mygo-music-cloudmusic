@@ -354,18 +354,71 @@ function toComment(comment) {
   };
 }
 
+// Short-lived caches keep re-opened pages and overlapping lists (daily, radar,
+// playlists, albums) from refetching the same song details and page payloads.
+// Song privileges depend on the account, so details are cached per session
+// object; a sign-in or sign-out always installs a fresh one.
+const SONG_CACHE_TTL = 5 * 60 * 1000;
+const SONG_CACHE_MAX = 4000;
+const songCaches = new WeakMap();
+const sessionKeys = new WeakMap();
+let sessionKeySeed = 0;
+const pageCache = new Map();
+
+function sessionKey(activeSession) {
+  let key = sessionKeys.get(activeSession);
+  if (!key) { key = ++sessionKeySeed; sessionKeys.set(activeSession, key); }
+  return key;
+}
+
+function songCacheFor(activeSession) {
+  let cache = songCaches.get(activeSession);
+  if (!cache) { cache = new Map(); songCaches.set(activeSession, cache); }
+  return cache;
+}
+
+// Shares one in-flight or finished result per page and account for `ttl` ms.
+// Failures are never kept, so a retry always reaches the network.
+function cachedPage(key, ttl, loader) {
+  const full = `${epoch}|${sessionKey(currentSession())}|${key}`;
+  const now = Date.now();
+  const hit = pageCache.get(full);
+  if (hit && hit.expires > now) return hit.promise;
+  const entry = { promise: loader(), expires: now + ttl };
+  pageCache.set(full, entry);
+  if (pageCache.size > 40) {
+    for (const [name, value] of pageCache) if (value.expires <= now) pageCache.delete(name);
+  }
+  entry.promise.catch(() => { if (pageCache.get(full) === entry) pageCache.delete(full); });
+  return entry.promise;
+}
+
 async function songDetails(ids, originals = [], options = {}) {
   if (!ids.length) return [];
+  const activeSession = options.session || currentSession();
+  const cache = songCacheFor(activeSession);
+  const now = Date.now();
+  const missing = [...new Set(ids.map(String))].filter((id) => {
+    const hit = cache.get(id);
+    return !hit || now - hit.at > SONG_CACHE_TTL;
+  });
   const batches = [];
-  for (let offset = 0; offset < ids.length; offset += 400) {
-    batches.push(ids.slice(offset, offset + 400));
+  for (let offset = 0; offset < missing.length; offset += 400) {
+    batches.push(missing.slice(offset, offset + 400));
   }
   const results = await Promise.all(batches.map(async (batch) => {
     const data = await eapi("/api/v3/song/detail", { c: JSON.stringify(batch.map((id) => ({ id: Number(idOf(id)) }))) }, options);
     const privileges = new Map((data.privileges || []).map((p) => [String(p.id), p]));
     return (data.songs || []).map((song) => ({ ...song, privilege: privileges.get(String(song.id)) || song.privilege }));
   }));
-  const byID = new Map(results.flat().map((song) => [String(song.id), song]));
+  for (const song of results.flat()) cache.set(String(song.id), { song, at: now });
+  if (cache.size > SONG_CACHE_MAX) {
+    for (const name of cache.keys()) {
+      if (cache.size <= SONG_CACHE_MAX * 0.75) break;
+      cache.delete(name);
+    }
+  }
+  const byID = new Map(ids.map((id) => [String(id), cache.get(String(id))?.song]).filter(([, song]) => song));
   const fallback = new Map(originals.map((song) => [String(song.id), song]));
   // MyGo advances offset by the number of returned tracks. Keep a slot for
   // every requested ID, including songs removed from the detail response.
@@ -780,6 +833,10 @@ async function discoverySection(activeSession = currentSession()) {
 }
 
 export async function home() {
+  return cachedPage("home", 60 * 1000, loadHome);
+}
+
+async function loadHome() {
   const activeSession = currentSession();
   const generation = epoch;
   if (!activeSession.cookies.MUSIC_U) {
@@ -961,6 +1018,14 @@ async function followedArtists(limit = 2000) {
 }
 
 export async function browse({ page }) {
+  let ttl = 0;
+  if (page === "square" || page === "charts" || page.startsWith("square:tag:")) ttl = 5 * 60 * 1000;
+  else if (page === "daily:categories") ttl = 10 * 60 * 1000;
+  else if (page === "recommendations" || page === "discovery") ttl = 60 * 1000;
+  return ttl ? cachedPage(`browse:${page}`, ttl, () => loadBrowse({ page })) : loadBrowse({ page });
+}
+
+async function loadBrowse({ page }) {
   if (page === "me") {
     const activeSession = currentSession();
     const generation = epoch;
@@ -1504,7 +1569,7 @@ async function artistAlbums(id) {
   // advancing by raw page length so overlapping albums do not shift offsets.
   const albums = new Map();
   for (let offset = 0; offset < 10000;) {
-    const data = await request(`/api/artist/albums/${id}`, { limit: PAGE_SIZE, offset });
+    const data = await request(`/api/artist/albums/${id}`, { limit: 200, offset });
     const items = data.hotAlbums || [];
     const previousSize = albums.size;
     for (const item of items) albums.set(String(item.id), toAlbum(item));

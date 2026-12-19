@@ -1735,3 +1735,48 @@ test("home deduplicates radar playlists against recommendations; guest home, rec
   assert.ok(meLinks.every(l => l.imageUrl && !l.imageUrl.includes("lower-alb.jpg") && !l.imageUrl.includes("lower-pl.jpg")));
   assert.equal(new Set(meLinks.map(l => l.imageUrl)).size, 6);
 });
+
+test("song details and static pages are cached per account, never cache failures, and reset on sign-out", async () => {
+  let detailBatches = [];
+  let squareCalls = 0;
+  let failChartsOnce = true;
+  let chartCalls = 0;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    if (url.includes("/api/playlist/highquality/tags")) { squareCalls++; return response({ code: 200, tags: [] }); }
+    if (url.includes("/api/playlist/highquality/list")) return response({ code: 200, more: false, playlists: [] });
+    if (url.includes("/api/toplist/detail")) {
+      chartCalls++;
+      if (failChartsOnce) { failChartsOnce = false; throw new Error("synthetic outage"); }
+      return response({ code: 200, list: [{ id: 1, name: "飙升榜", ToplistType: "S" }] });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({ code: 200, playlist: { id: 9, trackCount: 3, trackIds: [{ id: 1 }, { id: 2 }, { id: 3 }] } });
+    }
+    const { path, data } = decode(init.body);
+    assert.equal(path, "/api/v3/song/detail");
+    const ids = JSON.parse(data.c).map(item => item.id);
+    detailBatches.push(ids);
+    return response({ code: 200, songs: ids.map(id => song(id)), privileges: ids.map(id => ({ id, st: 0, pl: 320000 })) });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  const first = await plugin.playlist({ id: "9" });
+  const second = await plugin.playlist({ id: "9" });
+  assert.deepEqual(first.tracks.map(t => t.id), ["1", "2", "3"]);
+  assert.deepEqual(second.tracks.map(t => t.id), ["1", "2", "3"]);
+  assert.equal(detailBatches.length, 1, "second open must reuse cached song details");
+
+  await plugin.browse({ page: "square" });
+  await plugin.browse({ page: "square" });
+  assert.equal(squareCalls, 1);
+
+  await assert.rejects(plugin.browse({ page: "charts" }), /无法读取网易云音乐/);
+  const charts = await plugin.browse({ page: "charts" });
+  assert.equal(charts.sections[0].title, "官方榜");
+  await plugin.browse({ page: "charts" });
+  assert.equal(chartCalls, 2, "failure is retried once, success is then cached");
+
+  plugin.signOut();
+  await plugin.browse({ page: "square" });
+  assert.equal(squareCalls, 2, "sign-out must drop cached pages");
+});
