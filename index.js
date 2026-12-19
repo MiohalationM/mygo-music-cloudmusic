@@ -318,13 +318,35 @@ function trackIdentity(value) {
   return { audio, thread: `R_SO_4_${audio}` };
 }
 
+const NETEASE_EMOJIS = {
+  大笑: "😄", 可爱: "😊", 憨笑: "😁", 色: "😍", 亲亲: "😘", 惊恐: "😱",
+  流泪: "😢", 亲: "😗", 呆: "😐", 哀伤: "😞", 呲牙: "😬", 吐舌: "😜",
+  撇嘴: "😒", 怒: "😠", 奸笑: "😏", 汗: "😓", 痛苦: "😖", 惶恐: "😨",
+  生病: "🤒", 口罩: "😷", 大哭: "😭", 晕: "😵", 发怒: "😡", 开心: "😃",
+  鬼脸: "😝", 皱眉: "😟", 流感: "🤧", 爱心: "❤️", 心碎: "💔", 钟情: "💘",
+  星星: "⭐", 生气: "💢", 便便: "💩", 强: "👍", 弱: "👎", 拜: "🙏",
+  牵手: "👫", 跳舞: "💃", 禁止: "🚫", 这边: "👉", 爱意: "💞", 示爱: "💑",
+  嘴唇: "💋", 狗: "🐶", 猫: "🐱", 猪: "🐷", 兔子: "🐰", 小鸡: "🐥",
+  公鸡: "🐓", 幽灵: "👻", 圣诞: "🎅", 外星: "👽", 钻石: "💎", 礼物: "🎁",
+  男孩: "👦", 女孩: "👧", 蛋糕: "🎂", 18: "🔞", 圈: "⭕", 叉: "❌",
+  哭哭: "😭", 笑哭: "😂", 捂脸: "🤦", 狗头: "🐶", 星星眼: "🤩", 比心: "🫶",
+  裂开: "🫠", 玫瑰: "🌹", 握手: "🤝", 拥抱: "🤗", 鼓掌: "👏", 合十: "🙏",
+  祈祷: "🙏", 赞: "👍", 微笑: "🙂", 偷笑: "🤭", 害羞: "😳", 委屈: "🥺",
+  惊吓: "😨", 可怜: "🥺", 吐: "🤮", 睡觉: "😴", 发呆: "😶", 思考: "🤔",
+  吃瓜: "🍉", 叹气: "😮‍💨",
+};
+
+function formatCommentText(text) {
+  return String(text || "").replace(/\[([^\[\]]{1,8})\]/g, (raw, name) => NETEASE_EMOJIS[name] || raw);
+}
+
 function toComment(comment) {
   const quote = (comment.beReplied || []).map(reply =>
-    `${reply.user?.nickname || ""}：${reply.content || ""}`).join("\n");
+    `${reply.user?.nickname || ""}：${formatCommentText(reply.content)}`).join("\n");
   return {
     id: String(comment.commentId), author: comment.user?.nickname || "",
     avatarUrl: artworkURL(comment.user?.avatarUrl),
-    text: (comment.content || "") + (quote ? `\n\n回复：${quote}` : ""),
+    text: formatCommentText(comment.content) + (quote ? `\n\n回复：${quote}` : ""),
     time: comment.time || 0, likes: comment.likedCount || 0, liked: !!comment.liked,
   };
 }

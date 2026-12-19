@@ -1295,3 +1295,22 @@ test("scene roaming sends SCENE_RCMD subMode and like retries transient -460", a
   await plugin.like({ id: "3", on: true });
   assert.equal(likeAttempts, 2);
 });
+
+test("comments translate NetEase emoji shortcodes while preserving unknown brackets", async () => {
+  const { plugin } = await setup(async (url) => {
+    if (url.includes("/hotcomments/")) return response({ code: 200, hotComments: [] });
+    return response({
+      code: 200,
+      comments: [{
+        commentId: 1,
+        content: "好听[大哭][亲亲][未知标签]",
+        beReplied: [{ user: { nickname: "B" }, content: "同感[哭哭]" }],
+        user: { nickname: "A" },
+      }],
+      total: 1,
+      more: false,
+    });
+  });
+  const page = await plugin.comments({ trackId: "1" });
+  assert.equal(page.comments[0].text, "好听😭😘[未知标签]\n\n回复：B：同感😭");
+});
