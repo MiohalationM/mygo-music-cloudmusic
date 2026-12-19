@@ -364,8 +364,9 @@ test("guests can discover entries but private recommendations ask for sign-in", 
   const home = await plugin.home();
   assert.ok(home.sections.some(section => section.links?.some(link => link.page === "daily")));
   const stations = await plugin.stations();
-  assert.equal(stations.length, 4);
+  assert.equal(stations.length, 10);
   assert.ok(stations.some(station => station.id === "HEART"));
+  assert.ok(stations.some(station => station.id === "SCENE:FOCUS"));
   assert.ok(stations.every(station => station.description.includes("个性化服务")));
   for (const page of ["daily", "radar", "recommendations"]) await assert.rejects(plugin.browse({ page }), { code: "signIn" });
   await assert.rejects(plugin.stationNext({ id: "DEFAULT" }), { code: "signIn" });
@@ -1263,4 +1264,34 @@ test("suggest, recent, played, playlist management and comment actions work clea
     "/api/v1/comment/like",
     "/api/resource/comments/add",
   ]);
+});
+
+test("scene roaming sends SCENE_RCMD subMode and like retries transient -460", async (t) => {
+  t.mock.method(globalThis, "setTimeout", (fn) => { fn(); return 0; });
+  let radioPayload = null;
+  let likeAttempts = 0;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    const { path, data } = decode(init.body);
+    if (path === "/api/v1/radio/get") {
+      radioPayload = data;
+      return response({ code: 200, data: [song(3)] });
+    }
+    if (path === "/api/v3/song/detail") {
+      return response({ code: 200, songs: [song(3)], privileges: [{ id: 3, st: 0, pl: 320000 }] });
+    }
+    if (path === "/api/radio/like") {
+      likeAttempts++;
+      return response({ code: likeAttempts === 1 ? -460 : 200 });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  const tracks = await plugin.stationNext({ id: "SCENE:FOCUS" });
+  assert.equal(radioPayload.mode, "SCENE_RCMD");
+  assert.equal(radioPayload.subMode, "FOCUS");
+  assert.deepEqual(tracks.map(track => track.id), ["3"]);
+
+  await plugin.like({ id: "3", on: true });
+  assert.equal(likeAttempts, 2);
 });

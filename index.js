@@ -232,7 +232,11 @@ async function request(path, params = {}, options = {}) {
       error.neteaseCode = code;
       throw error;
     }
-    if (code === 405) throw new Error("网易云暂时限制了请求，请稍后再试");
+    if (code === 405) {
+      const error = new Error("网易云暂时限制了请求，请稍后再试");
+      error.neteaseCode = 405;
+      throw error;
+    }
     throw new Error(`网易云接口返回错误（${Number.isFinite(code) ? code : "未知"}）`);
   }
   acceptResponseCookies(response, activeSession);
@@ -1128,6 +1132,19 @@ export async function artist({ id }) {
   };
 }
 
+async function retryTransientRisk(fn, activeSession, generation) {
+  const delays = [700, 2100];
+  for (let attempt = 0; ; attempt++) {
+    checkAccountSession(activeSession, generation);
+    try {
+      return await fn();
+    } catch (error) {
+      if (![460, -460, 405].includes(error.neteaseCode) || attempt >= delays.length) throw error;
+      await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+    }
+  }
+}
+
 async function likedIDs() {
   const activeSession = currentSession();
   const generation = epoch;
@@ -1135,7 +1152,10 @@ async function likedIDs() {
   checkAccountSession(activeSession, generation);
   if (likedCache && likedCache.uid === profile.id && Date.now() - likedCache.at < 60000) return likedCache.ids;
   const revision = likedRevision;
-  const data = await eapi("/api/song/like/get", { uid: profile.id }, { session: activeSession, keepSession: true });
+  const data = await retryTransientRisk(
+    () => eapi("/api/song/like/get", { uid: profile.id }, { session: activeSession, keepSession: true }),
+    activeSession, generation,
+  );
   checkAccountSession(activeSession, generation);
   if (revision !== likedRevision) throw new Error("喜欢状态已更新，请重试");
   const ids = (data.ids || []).map(String);
@@ -1170,9 +1190,12 @@ export async function like({ id, on }) {
   const generation = epoch;
   await requireAccount();
   checkAccountSession(activeSession, generation);
-  await eapi("/api/radio/like", { alg: "itembased", trackId: identity.audio, like: String(!!on), time: "3" }, {
-    session: activeSession, keepSession: true,
-  });
+  await retryTransientRisk(
+    () => eapi("/api/radio/like", { alg: "itembased", trackId: identity.audio, like: String(!!on), time: "3" }, {
+      session: activeSession, keepSession: true,
+    }),
+    activeSession, generation,
+  );
   checkAccountSession(activeSession, generation);
   likedRevision++;
   likedCache = null;
@@ -1608,20 +1631,32 @@ async function loadStream(id, quality, generation) {
   };
 }
 
+const SCENE_STATIONS = [
+  { id: "SCENE:EXERCISE", subMode: "EXERCISE", name: "运动漫游", description: "高燃节奏，适合跑步健身" },
+  { id: "SCENE:FOCUS", subMode: "FOCUS", name: "专注漫游", description: "轻缓沉浸，适合学习与工作" },
+  { id: "SCENE:NIGHT_EMO", subMode: "NIGHT_EMO", name: "深夜 emo", description: "深夜独处，细腻情绪旋律" },
+  { id: "SCENE:COMMUTE", subMode: "COMMUTE", name: "通勤漫游", description: "上下班路上的合拍歌单" },
+  { id: "SCENE:SLEEP_HELP", subMode: "SLEEP_HELP", name: "助眠漫游", description: "舒缓宁静，伴你安心入睡" },
+  { id: "SCENE:RELAX", subMode: "RELAX", name: "放松漫游", description: "轻松解压，放空片刻" },
+];
+
 // The host asks stationNext again as the queue runs out. These modes are
 // NetEase's own recommendations, not a shuffle of the current local list.
+// Returning more than 4 stations also enables MyGo's full cover-card grid UI.
 function stationList() {
   return [
     { id: "DEFAULT", name: "私人漫游", description: "随心听，持续推荐你可能喜欢的歌曲" },
     { id: "HEART", name: "心动模式", description: "基于我喜欢的音乐持续穿插相似推荐" },
     { id: "FAMILIAR", name: "熟悉的歌", description: "回到熟悉的旋律" },
     { id: "EXPLORE", name: "新发现", description: "探索还没听过的音乐" },
+    ...SCENE_STATIONS,
   ].map((station, index) => ({
-    ...station,
+    id: station.id,
+    name: station.name,
     // Older hosts replace source errors with a generic toast, so keep the
     // prerequisite visible on the station card as well.
     description: `${station.description}。需在网易云 App 中开启「个性化服务」。`,
-    imageUrl: discoveryCover(index + 3),
+    imageUrl: discoveryCover(index),
   }));
 }
 
@@ -1742,9 +1777,13 @@ async function heartNext() {
 
 export async function stationNext({ id }) {
   if (id === "HEART") return heartNext();
-  if (!["DEFAULT", "FAMILIAR", "EXPLORE"].includes(id)) throw fail("unsupported", "没有这个漫游模式");
+  const scene = SCENE_STATIONS.find(item => item.id === id);
+  if (!scene && !["DEFAULT", "FAMILIAR", "EXPLORE"].includes(id)) throw fail("unsupported", "没有这个漫游模式");
   await requireAccount();
-  const data = await eapi("/api/v1/radio/get", { mode: id, limit: 3 });
+  const payload = scene
+    ? { mode: "SCENE_RCMD", subMode: scene.subMode, limit: 3 }
+    : { mode: id, limit: 3 };
+  const data = await eapi("/api/v1/radio/get", payload);
   const songs = data.data || [];
   if (songs.length === 0) {
     let personalizationDisabled = false;
