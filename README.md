@@ -8,7 +8,7 @@
 [![MyGo Music](https://img.shields.io/badge/MyGo%20Music-0.1.21%2B-111111?style=flat-square)](https://github.com/egoist/mygo-music)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
-[**一键安装到 MyGo Music**](mygo-music://install-plugin?repo=MiohalationM/mygo-music-cloudmusic) · [下载 Release](https://github.com/MiohalationM/mygo-music-cloudmusic/releases) · [反馈问题](https://github.com/MiohalationM/mygo-music-cloudmusic/issues)
+[**一键安装到 MyGo Music**](mygo-music://install-plugin?repo=MiohalationM/mygo-music-cloudmusic) · [下载 MyGo Music](https://github.com/egoist/mygo-music/releases/latest) · [下载插件 Release](https://github.com/MiohalationM/mygo-music-cloudmusic/releases) · [反馈问题](https://github.com/MiohalationM/mygo-music-cloudmusic/issues)
 
 <br/>
 
@@ -19,6 +19,8 @@
 ---
 
 ## 安装
+
+本插件需要在 [MyGo Music](https://music.egoist.dev)（[GitHub](https://github.com/egoist/mygo-music) · [下载最新版](https://github.com/egoist/mygo-music/releases/latest)，版本 0.1.21 及以上）中使用，请先安装好播放器。
 
 插件使用独立 ID（`cloudmusic`），**可与原版 `netease` 插件共存，互不覆盖**。
 
