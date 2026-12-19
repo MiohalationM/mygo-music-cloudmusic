@@ -1314,3 +1314,57 @@ test("comments translate NetEase emoji shortcodes while preserving unknown brack
   const page = await plugin.comments({ trackId: "1" });
   assert.equal(page.comments[0].text, "好听😭😘[未知标签]\n\n回复：B：同感😭");
 });
+
+test("My Page quick links get covers; square, publisherPage, likeEpisode, recent albums and preferHires work", async () => {
+  const eapiCalls = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture", avatarUrl: "http://p1.music.126.net/av.jpg" } });
+    if (url.includes("/api/artist/sublist")) return response({ code: 200, hasMore: false, data: [] });
+    if (url.includes("/api/album/sublist")) return response({ code: 200, hasMore: false, data: [{ id: 101, name: "Album A", picUrl: "http://p1.music.126.net/a.jpg" }] });
+    if (url.includes("/api/user/playlist")) return response({ code: 200, more: false, playlist: [{ id: 9, name: "Mine", coverImgUrl: "http://p1.music.126.net/p.jpg", creator: { userId: 8 } }] });
+    if (url.includes("/api/play-record/song/list")) {
+      return response({ code: 200, data: { list: [{ playTime: 1000, data: { ...song(1), al: { id: 6, name: "Al", picUrl: "http://p1.music.126.net/r.jpg" } } }] } });
+    }
+    if (url.includes("/api/playlist/highquality/tags")) return response({ code: 200, tags: [{ name: "ACG" }] });
+    if (url.includes("/api/playlist/highquality/list")) {
+      return response({ code: 200, more: true, lasttime: 1700000000000, playlists: [{ id: 88, name: "ACG 精选", coverImgUrl: "http://p1.music.126.net/sq.jpg" }] });
+    }
+    if (url.includes("/api/djradio/get/byuser/v1")) {
+      return response({ code: 200, djRadios: [{ id: 55, name: "电台 A", picUrl: "http://p1.music.126.net/dj.jpg", dj: { userId: 32953014, nickname: "主播 A", avatarUrl: "http://p1.music.126.net/djav.jpg" } }] });
+    }
+    const { path, data } = decode(init.body);
+    if (path === "/api/v3/song/detail") {
+      return response({ code: 200, songs: [{ ...song(1), al: { id: 6, name: "Al", picUrl: "http://p1.music.126.net/r.jpg" } }], privileges: [{ id: 1, st: 0, pl: 320000 }] });
+    }
+    eapiCalls.push({ path, data });
+    if (path === "/api/song/enhance/player/url/v1") {
+      return response({ code: 200, data: [{ id: 1, code: 200, url: "https://m1.music.126.net/hires.flac", type: "flac", level: "hires", freeTrialInfo: null }] });
+    }
+    return response({ code: 200 });
+  }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
+
+  globalThis.host.setting = (key) => (key === "preferHires" ? "true" : "");
+
+  const me = await plugin.browse({ page: "me" });
+  const quick = me.sections.find(s => s.title === "常用入口");
+  assert.equal(quick.links.length, 5);
+  assert.ok(quick.links.every(l => l.imageUrl.startsWith("https://p1.music.126.net/")));
+
+  const square = await plugin.browse({ page: "square" });
+  assert.equal(square.sections[0].playlists[0].id, "88");
+  assert.equal(square.sections[1].links[0].title, "ACG");
+  const tagSquare = await plugin.browse({ page: square.sections[1].links[0].page });
+  assert.equal(tagSquare.title, "ACG · 精选歌单");
+
+  const dj = await plugin.browse({ page: "dj:32953014" });
+  assert.equal(dj.title, "主播 A");
+  assert.equal(dj.sections[0].shows[0].publisherPage, "dj:32953014");
+
+  await plugin.likeEpisode({ id: "program:999:1", on: true });
+  const stream = await plugin.stream({ id: "1", quality: "lossless" });
+  assert.equal(stream.quality, "lossless");
+  assert.equal(eapiCalls[0].path, "/api/resource/like");
+  assert.equal(eapiCalls[0].data.threadId, "A_DJ_1_999");
+  assert.equal(eapiCalls[1].data.level, "hires");
+  assert.equal(eapiCalls[1].data.encodeType, "flac");
+});

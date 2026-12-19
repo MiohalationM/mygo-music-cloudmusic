@@ -8,14 +8,15 @@
 
 - **个性化发现页**：
   - 登录后「推荐歌单」改走 `/api/v1/discovery/recommend/resource`（自动去重私人雷达并展示推荐理由），失败时依次回退 `HOMEPAGE_BLOCK_PLAYLIST_RCMD` 与公开列表；
-  - 通过单次 `/api/batch` 补齐 **雷达歌单**、**最近常听**、**风格单曲推荐**、**红心相似单曲推荐**，以及每日推荐/私人雷达入口的真实个人动态封面与文案；
-  - 新增 **分类日推** 二级页（按曲风、语种、情绪、场景浏览个性化每日推荐）；
+  - 通过单次 `/api/batch` 补齐 **雷达歌单**、**最近常听（歌单 + 专辑）**、**风格单曲推荐**、**红心相似单曲推荐**，以及每日推荐/私人雷达入口的真实个人动态封面与文案；
+  - 新增 **分类日推**（按曲风、语种、情绪、场景）与侧栏 **精选歌单广场**（`/api/playlist/highquality/tags` + `/api/playlist/highquality/list`）；
   - 自动清理网易云雷达/动态封面的 `imageView` + `watermark` 水印管道参数，还原纯净原版封面并支持宿主 `{size}y{size}` 按需缩略图。
 - **收藏、关注与我的主页**：
-  - 侧栏新增 **收藏的专辑**（`savedAlbums`）与 **关注的歌手**（`followed:artists`）；
-  - 支持专辑收藏/取消收藏（`saveAlbum`，详情页回显 `saved`）、歌手关注/取消关注（`followArtist`，歌手页回显 `following`）、歌单收藏/取消收藏（`savePlaylist`）、播客订阅/取消订阅（`subscribeShow`）；
-  - 接入账号菜单 **我的主页**（`account().page = "me"`），汇总展示最近播放、听歌排行、云盘、分类日推、关注的歌手、收藏的专辑与个人歌单。
-- **最近播放与听歌上报**：
+  - 侧栏新增 **最近播放**（最近 100 首）、**收藏的专辑**（`savedAlbums`）与 **关注的歌手**（`followed:artists`）；
+  - 支持专辑收藏/取消收藏（`saveAlbum`，详情页回显 `saved`）、歌手关注/取消关注（`followArtist`，歌手页回显 `following`）、歌单收藏/取消收藏（`savePlaylist`）、播客订阅/取消订阅（`subscribeShow`）、播客单集点赞（`likeEpisode`）与主播主页跳转（`publisherPage`）；
+  - 接入账号菜单 **我的主页**（`account().page = "me"`），为常用入口卡片自动配齐个人封面，并汇总展示关注的歌手、收藏的专辑与个人歌单。
+- **音质与播放**：
+  - 插件设置新增 **「无损音质优先请求 Hi-Res」** 开关（`preferHires`），不支持 Hi-Res 的歌曲自动回落标准无损；
   - 新增 `recent()`（`/api/play-record/song/list`）与 `played({ id })`（`/api/feedback/weblog`）。
 - **搜索联想与完整歌单管理**：
   - 新增搜索框实时联想建议 `suggest()`；

@@ -283,11 +283,14 @@ function toPlaylist(playlist) {
 }
 
 function toShow(show) {
-  return {
+  const result = {
     id: String(show.id), name: show.name || "", imageUrl: artworkURL(show.picUrl),
     description: show.desc || "", publisher: show.dj?.nickname || "",
     episodeCount: show.programCount || 0, subscribed: !!show.subed,
   };
+  const publisherID = validNumericID(show.dj?.userId);
+  if (publisherID) result.publisherPage = `dj:${publisherID}`;
+  return result;
 }
 
 function toEpisode(program, show) {
@@ -663,19 +666,32 @@ async function fetchHomeBatch(activeSession, generation) {
 
   const recent = batch["/api/pc/recent/listen/list"];
   if (Number(recent?.code) === 200) {
-    const seen = new Set();
+    const seenPlaylists = new Set();
+    const seenAlbums = new Set();
     const playlists = [];
+    const albums = [];
     for (const item of recent.data?.resources || []) {
-      if (!["list", "playlist", "toplist"].includes(item?.resourceType)) continue;
-      const id = validNumericID(item.resourceId);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      playlists.push(toPlaylist({
-        id, name: item.title || "", coverImgUrl: item.coverUrlList?.[0] || "", description: item.tag || "",
-      }));
+      const id = validNumericID(item?.resourceId);
+      if (!id) continue;
+      if (["list", "playlist", "toplist"].includes(item.resourceType)) {
+        if (seenPlaylists.has(id)) continue;
+        seenPlaylists.add(id);
+        playlists.push(toPlaylist({
+          id, name: item.title || "", coverImgUrl: item.coverUrlList?.[0] || "", description: item.tag || "",
+        }));
+      } else if (item.resourceType === "album") {
+        if (seenAlbums.has(id)) continue;
+        seenAlbums.add(id);
+        albums.push(toAlbum({
+          id, name: item.title || "", picUrl: item.coverUrlList?.[0] || "",
+        }));
+      }
     }
     if (playlists.length) {
       result.recentSection = { title: recent.data?.title || "最近常听", playlists };
+    }
+    if (albums.length) {
+      result.recentAlbumSection = { title: "最近常听的专辑", albums };
     }
   }
 
@@ -763,13 +779,14 @@ export async function home() {
   ];
   if (batch?.radarSection) sections.push(batch.radarSection);
   if (batch?.recentSection) sections.push(batch.recentSection);
+  if (batch?.recentAlbumSection) sections.push(batch.recentAlbumSection);
   sections.push(
     { title: "私人漫游", stations: stationList() },
     { title: "我的音乐", links: [
-      { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent" },
-      { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
-      { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
-      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
+      { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent", imageUrl: discoveryCover(4) },
+      { title: "最近一周", subtitle: "听歌排行", page: "record:week", imageUrl: discoveryCover(5) },
+      { title: "所有时间", subtitle: "听歌排行", page: "record:all", imageUrl: discoveryCover(6) },
+      { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: discoveryCover(7) },
     ] },
   );
   if (batch?.styleSection) sections.push(batch.styleSection);
@@ -810,22 +827,31 @@ export async function browse({ page }) {
     const generation = epoch;
     const profile = await requireAccount();
     checkAccountSession(activeSession, generation);
-    const [artistsRes, albumsRes, playlistsRes] = await Promise.allSettled([
+    const [artistsRes, albumsRes, playlistsRes, recentRes] = await Promise.allSettled([
       followedArtists(12),
       savedAlbums({ offset: 0 }),
       playlists(),
+      recent(),
     ]);
-    for (const outcome of [artistsRes, albumsRes, playlistsRes]) {
+    for (const outcome of [artistsRes, albumsRes, playlistsRes, recentRes]) {
       if (outcome.status === "rejected" && outcome.reason?.code === "signIn") throw outcome.reason;
     }
     checkAccountSession(activeSession, generation);
+    const covers = [...new Set([
+      ...(recentRes.status === "fulfilled" ? recentRes.value.map(item => item.album?.imageUrl) : []),
+      ...(albumsRes.status === "fulfilled" ? albumsRes.value.albums.map(item => item.imageUrl) : []),
+      ...(playlistsRes.status === "fulfilled" ? playlistsRes.value.map(item => item.imageUrl) : []),
+      ...(discoveryCovers || []),
+      profile.imageUrl,
+    ].filter(Boolean))];
+    const coverAt = index => covers.length ? covers[index % covers.length] : "";
     const sections = [
       { title: "常用入口", links: [
-        { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent" },
-        { title: "最近一周", subtitle: "听歌排行", page: "record:week" },
-        { title: "所有时间", subtitle: "听歌排行", page: "record:all" },
-        { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0" },
-        { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories" },
+        { title: "最近播放", subtitle: "最近听过的歌曲", page: "recent", imageUrl: coverAt(0) },
+        { title: "最近一周", subtitle: "听歌排行", page: "record:week", imageUrl: coverAt(1) },
+        { title: "所有时间", subtitle: "听歌排行", page: "record:all", imageUrl: coverAt(2) },
+        { title: "音乐云盘", subtitle: "我的云盘歌曲", page: "cloud:0", imageUrl: coverAt(3) },
+        { title: "分类日推", subtitle: "按曲风、语种、情绪与场景的每日推荐", page: "daily:categories", imageUrl: coverAt(4) },
       ] },
     ];
     if (artistsRes.status === "fulfilled" && artistsRes.value.length) {
@@ -845,6 +871,66 @@ export async function browse({ page }) {
       subtitle: "网易云音乐 · 我的主页",
       imageUrl: profile.imageUrl || "",
       sections,
+    };
+  }
+  if (page === "square") {
+    const [tagsRes, listRes] = await Promise.all([
+      request("/api/playlist/highquality/tags", {}, { keepSession: true }),
+      request("/api/playlist/highquality/list", { cat: "全部", limit: PAGE_SIZE }, { keepSession: true }),
+    ]);
+    const playlists = (listRes.playlists || []).map(toPlaylist);
+    const squareCovers = playlists.map(item => item.imageUrl).filter(Boolean);
+    const links = (tagsRes.tags || [])
+      .filter(tag => tag?.name)
+      .slice(0, 24)
+      .map((tag, index) => ({
+        title: tag.name,
+        subtitle: "精品歌单",
+        page: `square:tag:${encodeURIComponent(tag.name)}:0`,
+        imageUrl: squareCovers.length ? squareCovers[index % squareCovers.length] : discoveryCover(index),
+      }));
+    const sections = [{
+      title: "全部精品歌单",
+      playlists,
+      empty: "暂时没有精选歌单",
+      morePage: listRes.more && listRes.lasttime ? `square:tag:${encodeURIComponent("全部")}:${listRes.lasttime}` : "",
+    }];
+    if (links.length) sections.push({ title: "分类精选", links });
+    return { title: "精选歌单", subtitle: "网易云音乐 · 精品歌单广场", sections };
+  }
+  if (page.startsWith("square:tag:")) {
+    const rest = page.slice(11);
+    const split = rest.lastIndexOf(":");
+    const rawCat = split >= 0 ? rest.slice(0, split) : rest;
+    const before = split >= 0 ? Number(rest.slice(split + 1)) : 0;
+    let cat;
+    try { cat = decodeURIComponent(rawCat); } catch { throw fail("unsupported", "无效的歌单分类"); }
+    const params = { cat: cat || "全部", limit: PAGE_SIZE };
+    if (Number.isSafeInteger(before) && before > 0) params.before = before;
+    const data = await request("/api/playlist/highquality/list", params, { keepSession: true });
+    const playlists = (data.playlists || []).map(toPlaylist);
+    return {
+      title: `${cat || "全部"} · 精选歌单`,
+      sections: [{
+        playlists,
+        empty: "暂时没有该分类的精选歌单",
+        morePage: data.more && data.lasttime && playlists.length ? `square:tag:${encodeURIComponent(cat || "全部")}:${data.lasttime}` : "",
+      }],
+    };
+  }
+  if (/^dj:\d+$/.test(page)) {
+    const uid = idOf(page.slice(3));
+    const data = await request("/api/djradio/get/byuser/v1", {}, {
+      form: new URLSearchParams({ userId: uid, limit: "100", offset: "0" }).toString(),
+      keepSession: true,
+    });
+    const shows = (data.djRadios || []).map(toShow);
+    const dj = data.djRadios?.[0]?.dj;
+    return {
+      title: dj?.nickname || "播客主播",
+      subtitle: shows.length ? `共 ${shows.length} 个播客` : "网易云播客主播",
+      imageUrl: artworkURL(dj?.avatarUrl),
+      sections: [{ shows, empty: "该主播暂无公开播客" }],
     };
   }
   if (page === "followed:artists") {
@@ -918,14 +1004,20 @@ export async function browse({ page }) {
     await requireAccount();
     const data = await request("/api/homepage/daily/song/config/get", {}, { keepSession: true });
     const categories = data.data?.categorys || [];
+    let coverIndex = 0;
     const sections = categories.map(category => {
       const links = (category.tagVOList || [])
         .filter(tag => validNumericID(tag?.tagId) && tag?.tagName)
-        .map(tag => ({
-          title: tag.tagName,
-          subtitle: `${category.categoryName || ""}日推`.trim(),
-          page: `daily:tag:${validNumericID(tag.tagId)}`,
-        }));
+        .map(tag => {
+          const link = {
+            title: tag.tagName,
+            subtitle: `${category.categoryName || ""}日推`.trim(),
+            page: `daily:tag:${validNumericID(tag.tagId)}`,
+          };
+          const imageUrl = discoveryCover(coverIndex++);
+          if (imageUrl) link.imageUrl = imageUrl;
+          return link;
+        });
       return links.length ? { title: category.categoryName || "分类", links } : null;
     }).filter(Boolean);
     return {
@@ -1225,6 +1317,22 @@ export async function like({ id, on }) {
   checkAccountSession(activeSession, generation);
   likedRevision++;
   likedCache = null;
+}
+
+export async function likeEpisode({ id, on }) {
+  const identity = trackIdentity(id);
+  if (!identity.program) throw fail("unsupported", "仅支持点赞或取消点赞播客节目");
+  const activeSession = currentSession();
+  const generation = epoch;
+  await requireAccount();
+  checkAccountSession(activeSession, generation);
+  await retryTransientRisk(
+    () => eapi(on ? "/api/resource/like" : "/api/resource/unlike", { threadId: identity.thread }, {
+      session: activeSession, keepSession: true,
+    }),
+    activeSession, generation,
+  );
+  checkAccountSession(activeSession, generation);
 }
 
 function checkAccountSession(activeSession, generation) {
@@ -1616,14 +1724,17 @@ export async function stream({ id, quality = "high" }) {
   finally { if (pendingStreams.get(key) === pending) pendingStreams.delete(key); }
 }
 
+export function setSetting() {}
+
 async function loadStream(id, quality, generation) {
-  const level = { standard: "standard", high: "exhigh", lossless: "lossless" }[quality] || "exhigh";
+  const preferHires = typeof host?.setting === "function" && host.setting("preferHires") === "true";
+  const level = { standard: "standard", high: "exhigh", lossless: preferHires ? "hires" : "lossless" }[quality] || "exhigh";
   let data;
   for (let attempt = 0; attempt < 2; attempt++) {
     if (generation !== epoch) throw new Error("账号状态已改变，请重试");
     try {
       data = await eapi("/api/song/enhance/player/url/v1", {
-        ids: JSON.stringify([Number(id)]), level, encodeType: level === "lossless" ? "flac" : "mp3",
+        ids: JSON.stringify([Number(id)]), level, encodeType: ["lossless", "hires"].includes(level) ? "flac" : "mp3",
       });
       break;
     } catch (error) {
