@@ -1929,8 +1929,6 @@ test("F1/F13: daily:categories emits tag:category pages without repetitive subti
     ["daily:tag:10010:1000", "10010", "民谣 · 分类日推", ["101", "102"]],
     ["daily:tag:10004:1000", "10004", "电音 · 分类日推", ["201", "202"]],
     ["daily:tag:10015:1000", "10015", "二次元 · 分类日推", ["301", "302"]],
-    ["daily:tag:10010:1000", "10010", "民谣 · 分类日推", ["101", "102"]],
-    ["daily:tag:10010", "10010", "民谣 · 分类日推", ["101", "102"]],
   ]) {
     const result = await plugin.browse({ page });
     assert.equal(result.title, title, page);
@@ -1942,11 +1940,22 @@ test("F1/F13: daily:categories emits tag:category pages without repetitive subti
       songId: "0",
     }, page);
   }
+  assert.equal(requests.length, 3);
+  // Reopening an already loaded tag (both explicit and cached legacy form) reuses
+  // the per-session cache without hitting NetEase's rate-limited endpoint again.
+  for (const page of ["daily:tag:10010:1000", "daily:tag:10010"]) {
+    const cached = await plugin.browse({ page });
+    assert.equal(cached.title, "民谣 · 分类日推", page);
+    assert.deepEqual(cached.sections[0].tracks.map((t) => t.id), ["101", "102"], page);
+  }
+  assert.equal(requests.length, 3);
 });
 
 // F1: disordered multi-tag responses resolve the matching tag; mismatched or
 // incomplete category responses fail explicitly instead of showing wrong tracks.
-test("F1: daily:tag handles disordered multi-tag responses and rejects mismatches or missing payloads", async () => {
+test("F1: daily:tag handles disordered multi-tag responses and rejects mismatches or missing payloads", async (t) => {
+  let nowMs = Date.parse("2026-12-20T04:30:00Z");
+  t.mock.method(Date, "now", () => nowMs);
   let payload = {
     dailySongs: [song(401), song(402)],
     tags: {
@@ -1996,6 +2005,9 @@ test("F1: daily:tag handles disordered multi-tag responses and rejects mismatche
     (error) => error.code === "unavailable" && /暂时没拿到这个分类的推荐/.test(error.message),
   );
 
+  // Advance past the 10-minute daily:tag cache TTL so invalid payload cases hit fetch.
+  nowMs += 11 * 60 * 1000;
+
   const invalidPayloads = [
     ["mismatched tag", {
       dailySongs: [song(501)],
@@ -2041,6 +2053,58 @@ test("F1: daily:tag handles disordered multi-tag responses and rejects mismatche
       },
     );
   }
+});
+
+// F1 anti-405 cache: daily:tag caches successes for up to 10 minutes (clamped
+// to the 06:00 UTC+8 refresh boundary) and never caches transient 405 errors.
+test("F1: daily:tag caches successes across repeat opens, expires at 06:00 UTC+8, and never caches 405 errors", async (t) => {
+  let nowMs = Date.parse("2026-12-20T21:58:00Z"); // 2026-12-21 05:58 UTC+8
+  t.mock.method(Date, "now", () => nowMs);
+  let calls = 0;
+  let rateLimited = true;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/homepage/category/daily/song/list")) {
+      calls++;
+      if (rateLimited) return response({ code: 405, message: "操作频繁，请稍候再试" });
+      return response({
+        code: 200,
+        data: {
+          dailySongs: [song(calls === 2 ? 701 : 702)],
+          tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10015, tagName: "二次元" }] },
+        },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  // 405 must reject cleanly and must NOT be cached.
+  await assert.rejects(plugin.browse({ page: "daily:tag:10015:1000" }), { neteaseCode: 405 });
+  assert.equal(calls, 1);
+
+  rateLimited = false;
+  const first = await plugin.browse({ page: "daily:tag:10015:1000" });
+  assert.equal(calls, 2);
+  assert.deepEqual(first.sections[0].tracks.map((tr) => tr.id), ["701"]);
+
+  // Reopening 1 minute later (05:59 UTC+8) reuses cache without calling the API.
+  nowMs += 60 * 1000;
+  const cached = await plugin.browse({ page: "daily:tag:10015:1000" });
+  assert.equal(calls, 2);
+  assert.deepEqual(cached.sections[0].tracks.map((tr) => tr.id), ["701"]);
+
+  // Crossing 06:00 UTC+8 (06:01, only 3 minutes after fetch) invalidates the cache.
+  nowMs = Date.parse("2026-12-20T22:01:00Z"); // 2026-12-21 06:01 UTC+8
+  const refreshed = await plugin.browse({ page: "daily:tag:10015:1000" });
+  assert.equal(calls, 3);
+  assert.deepEqual(refreshed.sections[0].tracks.map((tr) => tr.id), ["702"]);
 });
 
 // F2: remote reorder/insert must abort local drag without mutating the playlist,

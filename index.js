@@ -1950,30 +1950,34 @@ async function loadBrowse({ page }) {
     const inferred = !explicitCategoryId && !cachedCategoryId ? Math.floor(Number(tagId) / 10000) * 1000 : 0;
     const requestCategoryId = explicitCategoryId || cachedCategoryId || (inferred >= 1000 ? String(inferred) : "");
     const strictCategoryId = explicitCategoryId || cachedCategoryId;
-    const data = await request("/api/homepage/category/daily/song/list", {
-      source: "homepage", categoryId: requestCategoryId, tagId, songId: "0",
-    }, { session: activeSession, keepSession: true });
-    checkAccountSession(activeSession, generation);
-    const tags = data.data?.tags;
-    const returned = Array.isArray(tags?.tagVOList) ? tags.tagVOList : [];
-    const matched = returned.find(tag => validNumericID(tag?.tagId) === tagId && String(tag?.tagName || "").trim());
-    const categoryOk = !strictCategoryId || tags?.categoryId == null || String(tags.categoryId) === strictCategoryId;
-    if (!matched || !categoryOk || !Array.isArray(data.data?.dailySongs)) {
-      throw fail("unavailable", "暂时没拿到这个分类的推荐，请稍后重试");
-    }
-    const rawSongs = data.data.dailySongs;
-    const songs = rawSongs.filter(song => validNumericID(song?.id));
-    if (rawSongs.length > 0 && songs.length === 0) {
-      throw fail("unavailable", "暂时没拿到这个分类的推荐，请稍后重试");
-    }
-    const tracks = (await songDetails(songs.map(song => song.id), songs, {
-      session: activeSession, keepSession: true,
-    })).map(toTrack);
-    checkAccountSession(activeSession, generation);
-    return {
-      title: `${String(matched.tagName).trim()} · 分类日推`,
-      sections: [{ tracks, empty: "暂时没有该分类的每日推荐" }],
-    };
+    const cacheKey = `daily:tag:${tagId}:${requestCategoryId}:${strictCategoryId ? "strict" : "legacy"}`;
+    const ttl = Math.min(10 * 60 * 1000, dailyEditionInfo().msUntilRefresh);
+    return cachedPage(cacheKey, ttl, async () => {
+      const data = await request("/api/homepage/category/daily/song/list", {
+        source: "homepage", categoryId: requestCategoryId, tagId, songId: "0",
+      }, { session: activeSession, keepSession: true });
+      checkAccountSession(activeSession, generation);
+      const tags = data.data?.tags;
+      const returned = Array.isArray(tags?.tagVOList) ? tags.tagVOList : [];
+      const matched = returned.find(tag => validNumericID(tag?.tagId) === tagId && String(tag?.tagName || "").trim());
+      const categoryOk = !strictCategoryId || tags?.categoryId == null || String(tags.categoryId) === strictCategoryId;
+      if (!matched || !categoryOk || !Array.isArray(data.data?.dailySongs)) {
+        throw fail("unavailable", "暂时没拿到这个分类的推荐，请稍后重试");
+      }
+      const rawSongs = data.data.dailySongs;
+      const songs = rawSongs.filter(song => validNumericID(song?.id));
+      if (rawSongs.length > 0 && songs.length === 0) {
+        throw fail("unavailable", "暂时没拿到这个分类的推荐，请稍后重试");
+      }
+      const tracks = (await songDetails(songs.map(song => song.id), songs, {
+        session: activeSession, keepSession: true,
+      })).map(toTrack);
+      checkAccountSession(activeSession, generation);
+      return {
+        title: `${String(matched.tagName).trim()} · 分类日推`,
+        sections: [{ tracks, empty: "暂时没有该分类的每日推荐" }],
+      };
+    });
   }
   if (/^playlist:\d+$/.test(page)) {
     const pl = await playlist({ id: page.slice(9) });
