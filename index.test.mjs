@@ -1036,7 +1036,7 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
 
   assert.deepEqual(page.sections.map(s => s.title), [
     "每日推荐",
-    "常用入口",
+    "精选推荐",
     "推荐歌单",
     "测试用户的雷达歌单",
     "最近常听",
@@ -1054,7 +1054,8 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   assert.deepEqual(hero.tracks.map(t => t.id), ["100", "101"]);
 
   const featured = page.sections[1];
-  assert.equal(featured.title, "常用入口");
+  assert.equal(featured.title, "精选推荐");
+  assert.equal(featured.morePage, "daily:categories");
   assert.equal(featured.links.length, 6);
   assert.deepEqual(featured.links.map(l => l.page), [
     "radar",
@@ -1148,7 +1149,8 @@ test("signed-in home falls back cleanly on transient recommend/daily errors, pro
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
 
   const page = await plugin.home();
-  assert.equal(page.sections[0].title, "常用入口");
+  assert.equal(page.sections[0].title, "精选推荐");
+  assert.equal(page.sections[0].morePage, "daily:categories");
   assert.equal(page.sections[0].links.length, 6);
   assert.deepEqual(page.sections[0].links.map(l => l.page), [
     "daily",
@@ -1178,8 +1180,16 @@ test("signed-in home falls back cleanly on transient recommend/daily errors, pro
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
   const noArtistPage = await noArtist.home();
   assert.equal(noArtistPage.sections[0].title, "每日推荐");
-  assert.equal(noArtistPage.sections[1].links[1].page, "charts");
-  assert.equal(noArtistPage.sections[1].links[1].title, "排行榜");
+  assert.equal(noArtistPage.sections[1].title, "精选推荐");
+  assert.equal(noArtistPage.sections[1].morePage, "daily:categories");
+  assert.deepEqual(noArtistPage.sections[1].links.map(l => l.page), [
+    "radar",
+    "daily:categories",
+    "record:week",
+    "record:all",
+    "cloud:0",
+    "charts",
+  ]);
 
   const { plugin: expired, storage } = await setup(async (url) => {
     if (url.includes("/api/v3/discovery/recommend/songs")) return response({ code: 301 });
@@ -2340,10 +2350,11 @@ test("F5: guest home prioritizes public discovery before login-gated links with 
   }
 });
 
-// F6, F8, F13: signed-in home renames section to 常用入口, removes duplicate
-// recommendations link, shortens copy, and excludes ALL 12 displayed playlist
-// covers (including #7–#12) from quick-link cover selection.
-test("F6/F8/F13: signed-in home uses 常用入口, omits duplicate recommendations link, and deduplicates covers against all 12 playlists", async () => {
+// F6, F8, F13: signed-in home aligns section to 精选推荐 (with daily:categories
+// morePage), removes duplicate recommendations link, shortens copy, and
+// excludes ALL 12 displayed playlist covers (including #7–#12) from quick-link
+// cover selection.
+test("F6/F8/F13: signed-in home uses 精选推荐, omits duplicate recommendations link, and deduplicates covers against all 12 playlists", async () => {
   const buildSignedInHome = async ({ includeArtistCard }) => {
     const personalized = Array.from({ length: 14 }, (_, i) => ({
       id: 6725424330 + i,
@@ -2431,20 +2442,17 @@ test("F6/F8/F13: signed-in home uses 常用入口, omits duplicate recommendatio
     const heroCover = page.sections[0].tracks[0].album.imageUrl;
 
     const entries = page.sections[1];
-    assert.equal(entries.title, "常用入口");
+    assert.equal(entries.title, "精选推荐");
+    assert.equal(entries.morePage, "daily:categories");
     assert.equal(entries.links.length, 6);
-    assert.deepEqual(entries.links.map((l) => l.page), [
-      "radar",
-      includeArtistCard ? "playlist:777888" : "charts",
-      "daily:categories",
-      "record:week",
-      "record:all",
-      "cloud:0",
-    ]);
+    assert.deepEqual(entries.links.map((l) => l.page), includeArtistCard
+      ? ["radar", "playlist:777888", "daily:categories", "record:week", "record:all", "cloud:0"]
+      : ["radar", "daily:categories", "record:week", "record:all", "cloud:0", "charts"]);
     assert.equal(entries.links.some((l) => l.page === "recommendations"), false);
-    assert.equal(entries.links[2].subtitle, "按风格和场景听");
-    assert.equal(entries.links[3].title, "本周排行");
-    assert.equal(entries.links[4].title, "总排行");
+    const catLink = entries.links.find((l) => l.page === "daily:categories");
+    assert.equal(catLink.subtitle, "按风格和场景听");
+    assert.equal(entries.links.find((l) => l.page === "record:week").title, "本周排行");
+    assert.equal(entries.links.find((l) => l.page === "record:all").title, "总排行");
 
     const rcmd = page.sections[2];
     assert.equal(rcmd.title, "推荐歌单");
@@ -2507,7 +2515,8 @@ test("F6/F8/F13: signed-in home uses 常用入口, omits duplicate recommendatio
 
   const fallbackPage = await fallbackPlugin.home();
   const fallbackEntries = fallbackPage.sections[0];
-  assert.equal(fallbackEntries.title, "常用入口");
+  assert.equal(fallbackEntries.title, "精选推荐");
+  assert.equal(fallbackEntries.morePage, "daily:categories");
   assert.equal(fallbackEntries.links.length, 6);
   assert.deepEqual(fallbackEntries.links.map((l) => l.page), [
     "daily",
@@ -2529,6 +2538,263 @@ test("F6/F8/F13: signed-in home uses 常用入口, omits duplicate recommendatio
   assert.ok(fallbackLinkCovers.every(Boolean));
   assert.equal(new Set(fallbackLinkCovers).size, 6);
   assert.ok(fallbackLinkCovers.every((cover) => !fallbackShownCovers.has(cover)));
+});
+
+// Webplayer alignment: signed-in home sends web3 headers on /api/batch and maps
+// official 精选推荐 cards (radar, artist pick, style daily mixes, mood & trend
+// playlists, and style demote fallbacks) directly with genuine official covers,
+// deduplicating featured playlists from 推荐歌单 and reserving official tag
+// covers for daily:categories.
+test("signed-in home aligns 精选推荐 with official NetEase web3 featured cards and reserves official category covers", async () => {
+  let seenBatchHeaders = null;
+  let fetchCount = 0;
+  const { plugin } = await setup(async (url, init) => {
+    fetchCount++;
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/v3/discovery/recommend/songs")) {
+      return response({
+        code: 200,
+        data: {
+          dailySongs: [{
+            ...song(100),
+            al: { id: 100, name: "Hero", picUrl: "http://p1.music.126.net/hero-daily.jpg" },
+          }],
+        },
+      });
+    }
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({
+        code: 200,
+        recommend: [
+          { id: 3136952023, name: "私人雷达", picUrl: "http://p1.music.126.net/radar-rcmd.jpg" },
+          // Deliberately include the featured artist playlist so we verify deduplication out of 推荐歌单.
+          { id: 8873757468, name: "听·やなぎなぎ", picUrl: "http://p1.music.126.net/yanagi.jpg" },
+          ...Array.from({ length: 14 }, (_, i) => ({
+            id: 6725424330 + i,
+            name: `推荐歌单 ${i + 1}`,
+            picUrl: `http://p1.music.126.net/rcmd-${i + 1}.jpg`,
+          })),
+        ],
+      });
+    }
+    if (url.includes("/api/batch")) {
+      seenBatchHeaders = init.headers;
+      return response({
+        code: 200,
+        "/api/pc/customize/block/page": {
+          code: 200,
+          data: {
+            blocks: [{
+              code: "CUSTOMIZE_PLAYLIST_MGC",
+              uiElement: { mainTitle: { title: "雷达歌单" } },
+              creatives: [
+                {
+                  uiElement: { mainTitle: { title: "新热趋势" }, image: { imageUrl: "http://p1.music.126.net/trend.jpg" } },
+                  resources: [{ resourceId: "5300458264" }],
+                },
+                {
+                  uiElement: { mainTitle: { title: "日系私人雷达" }, image: { imageUrl: "http://p1.music.126.net/jp-radar.jpg" } },
+                  resources: [{ resourceId: "2829896389" }],
+                },
+              ],
+            }],
+          },
+        },
+        "/api/homepage/block/page": { code: 200, data: { blocks: [] } },
+        "/api/pc/recent/listen/list": { code: 200, data: { resources: [] } },
+        "/api/pc/daily/rcmd/block": {
+          code: 200,
+          data: {
+            items: [
+              { moduleType: "daily_song_rec", resourceType: "dailySongs", subResourceType: "dailySong", coverText: "20", title: "每日推荐 | 从「生命線」听起", coverUrl: "http://p1.music.126.net/hero-daily.jpg" },
+              { moduleType: "artist_playlist", resourceType: "playList", resourceId: "8873757468", coverText: "听·やなぎなぎ", title: "听やなぎなぎ热门精选", coverUrl: "http://p1.music.126.net/yanagi.jpg" },
+              { moduleType: "radar", resourceType: "playList", resourceId: "3136952023", coverText: "私人雷达", title: "今天《だんご大家族》爱不释耳", coverUrl: "http://p1.music.126.net/radar-official.jpg" },
+              { moduleType: "user_like", resourceType: "star", coverText: "心动模式", title: "红心推荐", coverUrl: "http://p1.music.126.net/heart.jpg" },
+              { moduleType: "fm", resourceType: "fm", coverText: "私人漫游", title: "畅游", coverUrl: "http://p1.music.126.net/fm.jpg" },
+              { moduleType: "song_fm", resourceType: "similarSong", resourceId: "[\"1\"]", coverText: "相似歌曲", title: "第六感", coverUrl: "http://p1.music.126.net/sim-song.jpg" },
+              { moduleType: "artist_fm", resourceType: "similarArtist", resourceId: "[\"2\"]", coverText: "相似艺人", title: "鎖那", coverUrl: "http://p1.music.126.net/sim-artist.jpg" },
+              {
+                moduleType: "tag_daily_rec",
+                resourceType: "dailySongs",
+                subResourceType: "style_dailySong",
+                coverText: "二次元日推",
+                title: "此処に棘と死を、永遠の終わりに",
+                targetUrl: "orpheus://songrcmd?tab=style&source=homepage&categoryId=1000&tagId=10015&songId=2137413650",
+                coverUrl: "http://p1.music.126.net/acg-official.jpg",
+              },
+              { moduleType: "mood", resourceType: "playList", resourceId: "8448089511", coverText: "音乐旅行", title: "音乐旅行 ｜ 快乐与感受同行", coverUrl: "http://p1.music.126.net/mood-travel.jpg" },
+              { moduleType: "new_song_album", resourceType: "playList", resourceId: "5300458264", coverText: "新热趋势", title: "HIMEHINA新歌快递请查收", coverUrl: "http://p1.music.126.net/trend.jpg" },
+            ],
+            extInfo: {
+              pcRcmdDemoteItems: [
+                { resourceType: "dailySongs", subResourceType: "dailySong", coverText: "29", title: "忽略主日推", coverUrl: "http://p1.music.126.net/ignored.jpg" },
+                // Duplicate tagId 10015 (omitting categoryId + different coverText/coverUrl)
+                // must neither duplicate the home card nor overwrite 10015's primary official cover.
+                {
+                  resourceType: "dailySongs",
+                  subResourceType: "style_dailySong",
+                  coverText: "动漫日推重复",
+                  title: "不应覆盖二次元日推",
+                  coverUrl: "http://p1.music.126.net/acg-stale-override.jpg",
+                  extData: { tagId: 10015 },
+                },
+                {
+                  resourceType: "dailySongs",
+                  subResourceType: "style_dailySong",
+                  coverText: "欧美流行日推",
+                  title: "每日欧美流行推荐",
+                  coverUrl: "http://p1.music.126.net/hero-daily.jpg",
+                  extData: { tagId: 10002, categoryId: 1000 },
+                },
+                {
+                  resourceType: "dailySongs",
+                  subResourceType: "style_dailySong",
+                  coverText: "民谣日推",
+                  title: "每日民谣推荐",
+                  coverUrl: "http://p1.music.126.net/folk-official.jpg",
+                  extData: { tagId: 10010, categoryId: 1000 },
+                },
+              ],
+            },
+          },
+        },
+      });
+    }
+    if (url.includes("/api/homepage/daily/song/config/get")) {
+      return response({
+        code: 200,
+        data: {
+          categorys: [{
+            categoryId: 1000,
+            categoryName: "曲风",
+            tagVOList: [
+              { tagId: 10001, tagName: "华语流行" },
+              { tagId: 10015, tagName: "二次元" },
+              { tagId: 10010, tagName: "民谣" },
+            ],
+          }],
+        },
+      });
+    }
+    if (url.includes("/api/personalized/playlist")) {
+      return response({
+        code: 200,
+        result: Array.from({ length: 10 }, (_, i) => ({
+          id: 950 + i,
+          name: `精选合集 ${i}`,
+          picUrl: `http://p1.music.126.net/pool-${i}.jpg`,
+        })),
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return response({
+        code: 200,
+        songs: [{ ...song(100), al: { id: 100, name: "Hero", picUrl: "http://p1.music.126.net/hero-daily.jpg" } }],
+        privileges: [fullPrivilege(100)],
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const page = await plugin.home();
+  assert.equal(fetchCount, 4);
+  assert.equal(seenBatchHeaders["x-music-web-os"], "web3");
+  assert.equal(seenBatchHeaders["Nm-GCore-Status"], "1");
+
+  const featured = page.sections[1];
+  assert.equal(featured.title, "精选推荐");
+  assert.equal(featured.morePage, "daily:categories");
+  assert.deepEqual(featured.links.map((l) => [l.title, l.page, new URL(l.imageUrl).pathname]), [
+    ["私人雷达", "radar", "/radar-official.jpg"],
+    ["听·やなぎなぎ", "playlist:8873757468", "/yanagi.jpg"],
+    ["二次元日推", "daily:tag:10015:1000", "/acg-official.jpg"],
+    ["音乐旅行", "playlist:8448089511", "/mood-travel.jpg"],
+    ["新热趋势", "playlist:5300458264", "/trend.jpg"],
+    ["民谣日推", "daily:tag:10010:1000", "/folk-official.jpg"],
+  ]);
+  assert.equal(featured.links[3].subtitle, "快乐与感受同行");
+
+  const rcmd = page.sections[2];
+  assert.equal(rcmd.playlists.length, 12);
+  assert.equal(rcmd.playlists.some((p) => p.id === "8873757468"), false);
+  const radar = page.sections[3];
+  assert.deepEqual(radar.playlists.map((p) => p.id), ["2829896389"]);
+
+  // Opening daily:categories reuses the reserved official covers for 10015 & 10010
+  // without letting earlier tags steal them even under small-pool exhaustion.
+  const categories = await plugin.browse({ page: "daily:categories" });
+  const catLinks = categories.sections[0].links;
+  assert.equal(new URL(catLinks.find((l) => l.title === "二次元").imageUrl).pathname, "/acg-official.jpg");
+  assert.equal(new URL(catLinks.find((l) => l.title === "民谣").imageUrl).pathname, "/folk-official.jpg");
+  assert.notEqual(new URL(catLinks.find((l) => l.title === "华语流行").imageUrl).pathname, "/acg-official.jpg");
+  assert.notEqual(new URL(catLinks.find((l) => l.title === "华语流行").imageUrl).pathname, "/folk-official.jpg");
+
+  // Also test small-pool exhaustion where only 1 non-reserved cover exists ahead of
+  // two reserved official tags: earlier non-official tags must cycle the non-reserved
+  // cover instead of stealing an unclaimed official cover.
+  const { plugin: tight } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 9, nickname: "Tight" } });
+    if (url.includes("/api/v3/discovery/recommend/songs")) return response({ code: 200, data: { dailySongs: [song(100)] } });
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({ code: 200, recommend: [{ id: 11, name: "唯一通用封面", picUrl: "http://p1.music.126.net/only-common.jpg" }] });
+    }
+    if (url.includes("/api/batch")) {
+      return response({
+        code: 200,
+        "/api/pc/daily/rcmd/block": {
+          code: 200,
+          data: {
+            items: [
+              { moduleType: "tag_daily_rec", resourceType: "dailySongs", subResourceType: "style_dailySong", coverText: "二次元日推", title: "ACG", extData: { tagId: 10015, categoryId: 1000 }, coverUrl: "http://p1.music.126.net/tight-acg.jpg" },
+              { moduleType: "tag_daily_rec", resourceType: "dailySongs", subResourceType: "style_dailySong", coverText: "民谣日推", title: "Folk", extData: { tagId: 10010, categoryId: 1000 }, coverUrl: "http://p1.music.126.net/tight-folk.jpg" },
+            ],
+          },
+        },
+      });
+    }
+    if (url.includes("/api/homepage/daily/song/config/get")) {
+      return response({
+        code: 200,
+        data: {
+          categorys: [{
+            categoryId: 1000,
+            categoryName: "曲风",
+            tagVOList: [
+              { tagId: 10001, tagName: "华语流行" },
+              { tagId: 10003, tagName: "说唱" },
+              { tagId: 10015, tagName: "二次元" },
+              { tagId: 10010, tagName: "民谣" },
+            ],
+          }],
+        },
+      });
+    }
+    if (url.includes("/api/personalized/playlist")) {
+      return response({ code: 200, result: [] });
+    }
+    if (url.includes("/eapi/")) {
+      const { path } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse([100]);
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession("synthetic-tight", "9", "Tight"));
+
+  await tight.home();
+  const tightCats = await tight.browse({ page: "daily:categories" });
+  const tightLinks = tightCats.sections[0].links;
+  assert.equal(new URL(tightLinks.find((l) => l.title === "二次元").imageUrl).pathname, "/tight-acg.jpg");
+  assert.equal(new URL(tightLinks.find((l) => l.title === "民谣").imageUrl).pathname, "/tight-folk.jpg");
+  assert.notEqual(new URL(tightLinks.find((l) => l.title === "华语流行").imageUrl).pathname, "/tight-acg.jpg");
+  assert.notEqual(new URL(tightLinks.find((l) => l.title === "说唱").imageUrl).pathname, "/tight-folk.jpg");
+
+  // signOut clears official covers so a subsequent sign-in doesn't inherit stale covers.
+  tight.signOut();
+  await assert.rejects(tight.browse({ page: "daily:categories" }), { code: "signIn" });
 });
 
 // F7: daily:categories matches playlist covers semantically instead of taking
