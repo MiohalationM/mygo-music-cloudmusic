@@ -890,7 +890,8 @@ test("hot comment HTTP 503 degrades to chronological results, unlike HTTP 429", 
   }
 });
 
-test("signed-in home loads hero daily tracks, 6-card featured links without duplicate covers, and capped deduplicated sections", async () => {
+test("signed-in home loads hero daily tracks, 6-card featured links without duplicate covers, and capped deduplicated sections", async (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-20T04:30:00Z"));
   const watermarkCover = "http://p1.music.126.net/radar.jpg?imageView=1&thumbnail=800y800%7Cwatermark&type=1";
   const personalizedItems = Array.from({ length: 14 }, (_, i) => ({
     id: 6725424330 + i,
@@ -1049,7 +1050,7 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   const hero = page.sections[0];
   assert.equal(hero.title, "每日推荐");
   assert.equal(hero.pageTitle, "每日推荐");
-  assert.equal(hero.subtitle, "每日推荐 | 从「少女人形の見た夢」听起");
+  assert.equal(hero.subtitle, "每日 6:00 更新 · 从「少女人形の見た夢」听起");
   assert.equal(hero.morePage, undefined);
   assert.deepEqual(hero.tracks.map(t => t.id), ["100", "101"]);
 
@@ -1113,7 +1114,8 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   assert.equal(artistPlaylist.sections[0].empty, "歌单暂无歌曲");
 });
 
-test("signed-in home falls back cleanly on transient recommend/daily errors, propagates daily 301, and rejects sign-out mid-flight", async () => {
+test("signed-in home falls back cleanly on transient recommend/daily errors, propagates daily 301, and rejects sign-out mid-flight", async (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-20T04:30:00Z"));
   const { plugin } = await setup(async (url) => {
     if (url.includes("/api/v3/discovery/recommend/songs")) return { ok: false, status: 500 };
     if (url.includes("/api/v1/discovery/recommend/resource")) return { ok: false, status: 500 };
@@ -1160,7 +1162,7 @@ test("signed-in home falls back cleanly on transient recommend/daily errors, pro
     "record:all",
     "cloud:0",
   ]);
-  assert.equal(page.sections[0].links[0].subtitle, "今日日推");
+  assert.equal(page.sections[0].links[0].subtitle, "每日 6:00 更新 · 今日日推");
   assert.equal(page.sections[0].links[1].subtitle, "今日雷达");
   assert.equal(new URL(page.sections[0].links[2].imageUrl).pathname, "/extra-1.jpg");
   assert.equal(new URL(page.sections[0].links[3].imageUrl).pathname, "/extra-2.jpg");
@@ -2354,7 +2356,8 @@ test("F5: guest home prioritizes public discovery before login-gated links with 
 // morePage), removes duplicate recommendations link, shortens copy, and
 // excludes ALL 12 displayed playlist covers (including #7–#12) from quick-link
 // cover selection.
-test("F6/F8/F13: signed-in home uses 精选推荐, omits duplicate recommendations link, and deduplicates covers against all 12 playlists", async () => {
+test("F6/F8/F13: signed-in home uses 精选推荐, omits duplicate recommendations link, and deduplicates covers against all 12 playlists", async (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-20T04:30:00Z"));
   const buildSignedInHome = async ({ includeArtistCard }) => {
     const personalized = Array.from({ length: 14 }, (_, i) => ({
       id: 6725424330 + i,
@@ -2545,7 +2548,8 @@ test("F6/F8/F13: signed-in home uses 精选推荐, omits duplicate recommendatio
 // playlists, and style demote fallbacks) directly with genuine official covers,
 // deduplicating featured playlists from 推荐歌单 and reserving official tag
 // covers for daily:categories.
-test("signed-in home aligns 精选推荐 with official NetEase web3 featured cards and reserves official category covers", async () => {
+test("signed-in home aligns 精选推荐 with official NetEase web3 featured cards and reserves official category covers", async (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-20T04:30:00Z"));
   let seenBatchHeaders = null;
   let fetchCount = 0;
   const { plugin } = await setup(async (url, init) => {
@@ -2795,6 +2799,144 @@ test("signed-in home aligns 精选推荐 with official NetEase web3 featured car
   // signOut clears official covers so a subsequent sign-in doesn't inherit stale covers.
   tight.signOut();
   await assert.rejects(tight.browse({ page: "daily:categories" }), { code: "signIn" });
+});
+
+// Daily refresh edition awareness: NetEase refreshes daily recommendations at
+// 06:00 UTC+8. Before 06:00 (or whenever server dayOfMonth is still yesterday),
+// label the Hero card and daily page honestly as yesterday's edition and expire
+// the home cache cleanly at 00:00 and 06:00 UTC+8 boundaries.
+test("daily recommendation reflects 06:00 UTC+8 refresh window, server dayOfMonth priority, and boundary cache expiry", async (t) => {
+  let nowMs = Date.parse("2026-12-20T18:15:00Z"); // 2026-12-21 02:15 UTC+8
+  t.mock.method(Date, "now", () => nowMs);
+  let serverDay = null;
+  let dailyFails = false;
+  let homeCalls = 0;
+
+  const createPlugin = () => setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    if (url.includes("/api/v3/discovery/recommend/songs")) {
+      homeCalls++;
+      if (dailyFails) return { ok: false, status: 500 };
+      return response({ code: 200, data: { dailySongs: [song(100)] } });
+    }
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({ code: 200, recommend: [{ id: 500, name: "Rcmd", picUrl: "http://p1.music.126.net/r.jpg" }] });
+    }
+    if (url.includes("/api/batch")) {
+      return response({
+        code: 200,
+        "/api/pc/daily/rcmd/block": {
+          code: 200,
+          data: {
+            items: [{
+              moduleType: "daily_song_rec",
+              title: "每日推荐 | 从「生命線」听起",
+              coverUrl: "http://p1.music.126.net/d.jpg",
+              ...(serverDay != null ? { extData: { dayOfMonth: String(serverDay) } } : {}),
+            }],
+          },
+        },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse([100]);
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  // 1. 02:15 UTC+8 without server dayOfMonth -> yesterday (12月20日).
+  {
+    const { plugin } = await createPlugin();
+    const homePage = await plugin.home();
+    assert.equal(homePage.sections[0].title, "昨日推荐");
+    assert.equal(homePage.sections[0].pageTitle, "每日推荐 · 12月20日");
+    assert.equal(homePage.sections[0].subtitle, "当前仍为昨日（12月20日）推荐 · 每日 6:00 更新");
+
+    const dailyPage = await plugin.browse({ page: "daily" });
+    assert.equal(dailyPage.title, "每日推荐 · 12月20日");
+    assert.equal(dailyPage.subtitle, "当前仍为昨日（12月20日）推荐 · 每日 6:00 更新");
+  }
+
+  // 2. Cross-year boundary: 2027-01-01 01:30 UTC+8 with serverDay=31 -> 12月31日.
+  {
+    nowMs = Date.parse("2026-12-31T17:30:00Z"); // 2027-01-01 01:30 UTC+8
+    serverDay = 31;
+    const { plugin } = await createPlugin();
+    const homePage = await plugin.home();
+    assert.equal(homePage.sections[0].title, "昨日推荐");
+    assert.equal(homePage.sections[0].pageTitle, "每日推荐 · 12月31日");
+    assert.equal(homePage.sections[0].subtitle, "当前仍为昨日（12月31日）推荐 · 每日 6:00 更新");
+  }
+
+  // 3. Delayed server refresh at 06:02 UTC+8 (serverDay=20 on Dec 21) trusts server.
+  {
+    nowMs = Date.parse("2026-12-20T22:02:00Z"); // 2026-12-21 06:02 UTC+8
+    serverDay = 20;
+    const { plugin } = await createPlugin();
+    const homePage = await plugin.home();
+    assert.equal(homePage.sections[0].title, "昨日推荐");
+    assert.equal(homePage.sections[0].pageTitle, "每日推荐 · 12月20日");
+    const dailyPage = await plugin.browse({ page: "daily" });
+    assert.equal(dailyPage.title, "每日推荐 · 12月20日");
+  }
+
+  // 4. Early server refresh at 05:57 UTC+8 (serverDay=21 on Dec 21) trusts server.
+  {
+    nowMs = Date.parse("2026-12-20T21:57:00Z"); // 2026-12-21 05:57 UTC+8
+    serverDay = 21;
+    const { plugin } = await createPlugin();
+    const homePage = await plugin.home();
+    assert.equal(homePage.sections[0].title, "每日推荐");
+    assert.equal(homePage.sections[0].pageTitle, "每日推荐");
+    assert.equal(homePage.sections[0].subtitle, "每日 6:00 更新 · 从「生命線」听起");
+  }
+
+  // 5. Home cache expires cleanly at 06:00 UTC+8 boundary (after 20s, not 60s).
+  {
+    homeCalls = 0;
+    serverDay = 20;
+    nowMs = Date.parse("2026-12-20T21:59:45Z"); // 2026-12-21 05:59:45 UTC+8
+    const { plugin } = await createPlugin();
+    const beforeSix = await plugin.home();
+    assert.equal(beforeSix.sections[0].title, "昨日推荐");
+    assert.equal(homeCalls, 1);
+
+    nowMs = Date.parse("2026-12-20T22:00:05Z"); // 2026-12-21 06:00:05 UTC+8 (+20s)
+    serverDay = 21;
+    const afterSix = await plugin.home();
+    assert.equal(homeCalls, 2);
+    assert.equal(afterSix.sections[0].title, "每日推荐");
+  }
+
+  // 6. Home cache expires cleanly at 00:00 UTC+8 midnight boundary (+20s).
+  {
+    homeCalls = 0;
+    serverDay = 20;
+    nowMs = Date.parse("2026-12-20T15:59:45Z"); // 2026-12-20 23:59:45 UTC+8
+    const { plugin } = await createPlugin();
+    const beforeMidnight = await plugin.home();
+    assert.equal(beforeMidnight.sections[0].title, "每日推荐");
+    assert.equal(homeCalls, 1);
+
+    nowMs = Date.parse("2026-12-20T16:00:05Z"); // 2026-12-21 00:00:05 UTC+8 (+20s)
+    const afterMidnight = await plugin.home();
+    assert.equal(homeCalls, 2);
+    assert.equal(afterMidnight.sections[0].title, "昨日推荐");
+  }
+
+  // 7. Fallback daily link card at 02:15 UTC+8 when dailySongs fails transiently.
+  {
+    dailyFails = true;
+    serverDay = 20;
+    nowMs = Date.parse("2026-12-20T18:15:00Z"); // 2026-12-21 02:15 UTC+8
+    const { plugin } = await createPlugin();
+    const fallbackHome = await plugin.home();
+    assert.equal(fallbackHome.sections[0].links[0].page, "daily");
+    assert.equal(fallbackHome.sections[0].links[0].title, "昨日推荐");
+    assert.equal(fallbackHome.sections[0].links[0].subtitle, "当前仍为昨日（12月20日）推荐 · 每日 6:00 更新");
+  }
 });
 
 // F7: daily:categories matches playlist covers semantically instead of taking

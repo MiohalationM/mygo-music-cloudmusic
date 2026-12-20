@@ -37,6 +37,7 @@ let discoveryArt = null;
 let pendingCoverPool = null;
 const dailyCategoryByTag = new Map();
 const dailyTagOfficialCovers = new Map();
+let lastDailyServerDay = null;
 let heartState = null;
 let pendingHeart = null;
 let commentSnapshot = null;
@@ -146,6 +147,7 @@ function clearSession() {
   pendingCoverPool = null;
   dailyCategoryByTag.clear();
   dailyTagOfficialCovers.clear();
+  lastDailyServerDay = null;
   heartState = null;
   pendingHeart = null;
   commentSnapshot = null;
@@ -574,6 +576,7 @@ export async function signIn() {
       pendingCoverPool = null;
       dailyCategoryByTag.clear();
       dailyTagOfficialCovers.clear();
+      lastDailyServerDay = null;
       heartState = null;
       pendingHeart = null;
       profileCheckedAt = Date.now();
@@ -761,6 +764,73 @@ async function personalizedRecommendPlaylists(activeSession, generation) {
   return playlists;
 }
 
+const DAILY_REFRESH_HOUR_CST = 6;
+const CST_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function parseDayOfMonth(value) {
+  const text = String(value ?? "").trim();
+  if (!/^\d{1,2}$/.test(text)) return null;
+  const day = Number(text);
+  return day >= 1 && day <= 31 ? day : null;
+}
+
+function dailyEditionInfo(serverDayOfMonth = null, nowMs = Date.now()) {
+  const cstNow = new Date(nowMs + CST_OFFSET_MS);
+  const cstYear = cstNow.getUTCFullYear();
+  const cstMonth = cstNow.getUTCMonth() + 1;
+  const cstDay = cstNow.getUTCDate();
+  const cstHour = cstNow.getUTCHours();
+
+  const cstYesterday = new Date(nowMs + CST_OFFSET_MS - 24 * 60 * 60 * 1000);
+  const prevDay = cstYesterday.getUTCDate();
+
+  const serverDay = parseDayOfMonth(serverDayOfMonth);
+  let isPreviousDay;
+  if (serverDay === cstDay) isPreviousDay = false;
+  else if (serverDay === prevDay) isPreviousDay = true;
+  else isPreviousDay = cstHour < DAILY_REFRESH_HOUR_CST;
+
+  const editionDate = isPreviousDay ? cstYesterday : cstNow;
+  const editionMonth = editionDate.getUTCMonth() + 1;
+  const editionDay = editionDate.getUTCDate();
+  const editionLabel = `${editionMonth}月${editionDay}日`;
+  const isoDate = `${editionDate.getUTCFullYear()}-${String(editionMonth).padStart(2, "0")}-${String(editionDay).padStart(2, "0")}`;
+
+  const nextBoundaryUtc = Date.UTC(
+    cstYear,
+    cstMonth - 1,
+    cstHour < DAILY_REFRESH_HOUR_CST ? cstDay : cstDay + 1,
+    cstHour < DAILY_REFRESH_HOUR_CST ? DAILY_REFRESH_HOUR_CST : 0, 0, 0, 0,
+  ) - CST_OFFSET_MS;
+  const msUntilRefresh = Math.max(1000, nextBoundaryUtc - nowMs);
+
+  return {
+    isPreviousDay,
+    editionLabel,
+    isoDate,
+    msUntilRefresh,
+    heroTitle: isPreviousDay ? "昨日推荐" : "每日推荐",
+    pageTitle: isPreviousDay ? `每日推荐 · ${editionLabel}` : "每日推荐",
+  };
+}
+
+function formatDailySubtitle(edition, rawSubtitle = "") {
+  if (edition.isPreviousDay) {
+    return `当前仍为昨日（${edition.editionLabel}）推荐 · 每日 6:00 更新`;
+  }
+  const clean = formatFeaturedSubtitle("每日推荐", rawSubtitle);
+  return clean ? `每日 6:00 更新 · ${clean}` : "每日 6:00 更新，根据你的听歌口味精选";
+}
+
+function recentDailyServerDay(nowMs = Date.now()) {
+  if (!lastDailyServerDay) return null;
+  if (nowMs - lastDailyServerDay.at > 60 * 1000) return null;
+  if (dailyEditionInfo(null, lastDailyServerDay.at).isoDate !== dailyEditionInfo(null, nowMs).isoDate) {
+    return null;
+  }
+  return lastDailyServerDay.day;
+}
+
 function parseTargetQueryParam(targetUrl, key) {
   if (typeof targetUrl !== "string" || !targetUrl) return "";
   try {
@@ -917,7 +987,11 @@ async function fetchHomeBatch(activeSession, generation) {
     for (const item of daily.data?.items || []) {
       const cover = usableCoverURL(item?.coverUrl);
       if (item?.moduleType === "daily_song_rec" && !result.dailyCards.daily) {
-        result.dailyCards.daily = { subtitle: item.title || "", imageUrl: cover };
+        const dayOfMonth = parseDayOfMonth(item?.extData?.dayOfMonth) ?? parseDayOfMonth(item?.coverText);
+        result.dailyCards.daily = { subtitle: item.title || "", imageUrl: cover, dayOfMonth };
+        if (dayOfMonth != null && activeSession === session && generation === epoch) {
+          lastDailyServerDay = { day: dayOfMonth, at: Date.now() };
+        }
         continue;
       }
       const card = toFeaturedHomeCard(item);
@@ -1196,7 +1270,8 @@ async function discoverySection(activeSession = currentSession(), limit = 24) {
 }
 
 export async function home() {
-  return cachedPage("home", 60 * 1000, loadHome);
+  const ttl = Math.min(60 * 1000, dailyEditionInfo().msUntilRefresh);
+  return cachedPage("home", ttl, loadHome);
 }
 
 async function loadHome() {
@@ -1269,6 +1344,8 @@ async function loadHome() {
     : (batch?.fallbackPlaylists?.length ? batch.fallbackPlaylists : []);
 
   const dailyCard = batch?.dailyCards?.daily;
+  const dailyEdition = dailyEditionInfo(dailyCard?.dayOfMonth ?? null);
+  const dailySubtitle = formatDailySubtitle(dailyEdition, dailyCard?.subtitle);
   const radarCard = batch?.dailyCards?.radar;
   const rawFeatured = batch?.dailyCards?.featured || [];
   const rawDemotes = batch?.dailyCards?.demotes || [];
@@ -1297,8 +1374,8 @@ async function loadHome() {
   };
   if (!dailyTracks.length) {
     pushOfficialCard({
-      title: "每日推荐",
-      subtitle: dailyCard?.subtitle || "每天更新，为你推荐好音乐",
+      title: dailyEdition.heroTitle,
+      subtitle: dailySubtitle,
       page: "daily",
       imageUrl: dailyCard?.imageUrl || "",
     });
@@ -1401,9 +1478,9 @@ async function loadHome() {
   const sections = [];
   if (dailyTracks.length) {
     sections.push({
-      title: "每日推荐",
-      pageTitle: "每日推荐",
-      subtitle: dailyCard?.subtitle || "每天更新，根据你的听歌口味精选",
+      title: dailyEdition.heroTitle,
+      pageTitle: dailyEdition.pageTitle,
+      subtitle: dailySubtitle,
       tracks: dailyTracks,
     });
   }
@@ -1745,10 +1822,23 @@ async function loadBrowse({ page }) {
     return { title: "私人雷达", subtitle: radar.name, sections: [{ tracks: radar.tracks }] };
   }
   if (page === "daily") {
+    const activeSession = currentSession();
+    const generation = epoch;
     await requireAccount();
-    const data = await request("/api/v3/discovery/recommend/songs");
+    checkAccountSession(activeSession, generation);
+    const data = await request("/api/v3/discovery/recommend/songs", {}, { session: activeSession });
+    checkAccountSession(activeSession, generation);
     const songs = data.data?.dailySongs || [];
-    return { title: "每日推荐", sections: [{ tracks: (await songDetails(songs.map(song => song.id), songs)).map(toTrack) }] };
+    const tracks = (await songDetails(songs.map(song => song.id), songs, {
+      session: activeSession, keepSession: true,
+    })).map(toTrack);
+    checkAccountSession(activeSession, generation);
+    const edition = dailyEditionInfo(recentDailyServerDay());
+    return {
+      title: edition.pageTitle,
+      subtitle: formatDailySubtitle(edition),
+      sections: [{ tracks, empty: "暂时没有每日推荐歌曲" }],
+    };
   }
   if (page === "daily:categories") {
     const activeSession = currentSession();
