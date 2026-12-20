@@ -7,12 +7,14 @@ const response = (body, cookies = []) => ({
   ok: true, status: 200, json: async () => body, headers: { getSetCookie: () => cookies },
 });
 
-async function setup(handler, savedSession) {
+async function setup(handler, savedSession, settings = {}) {
   const storage = new Map(savedSession ? [["session", structuredClone(savedSession)]] : []);
   const prompts = [];
   const storageReads = [];
+  const settingValues = { ...settings };
   globalThis.host = {
     storage: { get: (k) => { storageReads.push(k); return storage.get(k); }, set: (k, v) => storage.set(k, structuredClone(v)), remove: (k) => storage.delete(k) },
+    setting: (key) => settingValues[key] ?? "",
     crypto: {
       md5: (text) => createHash("md5").update(text).digest("hex"),
       aesEcbEncrypt: (key, text) => {
@@ -24,7 +26,7 @@ async function setup(handler, savedSession) {
   };
   globalThis.fetch = handler;
   const plugin = await import(`./index.js?test=${++sequence}`);
-  return { plugin, storage, prompts, storageReads };
+  return { plugin, storage, prompts, storageReads, settings: settingValues };
 }
 
 function decode(body) {
@@ -1034,7 +1036,7 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
 
   assert.deepEqual(page.sections.map(s => s.title), [
     "每日推荐",
-    "精选推荐",
+    "常用入口",
     "推荐歌单",
     "测试用户的雷达歌单",
     "最近常听",
@@ -1052,14 +1054,14 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   assert.deepEqual(hero.tracks.map(t => t.id), ["100", "101"]);
 
   const featured = page.sections[1];
-  assert.equal(featured.title, "精选推荐");
+  assert.equal(featured.title, "常用入口");
   assert.equal(featured.links.length, 6);
   assert.deepEqual(featured.links.map(l => l.page), [
     "radar",
     "playlist:777888",
     "daily:categories",
-    "recommendations",
     "record:week",
+    "record:all",
     "cloud:0",
   ]);
   assert.equal(featured.links[0].subtitle, "今天《道》爱不释耳");
@@ -1081,8 +1083,8 @@ test("signed-in home loads hero daily tracks, 6-card featured links without dupl
   const featuredCovers = featured.links.map(l => l.imageUrl);
   assert.equal(new Set(featuredCovers).size, 6);
   assert.equal(featuredCovers.includes(hero.tracks[0].album.imageUrl), false);
-  const firstRowCovers = new Set(rcmd.playlists.slice(0, 6).map(p => p.imageUrl));
-  assert.ok(featuredCovers.every(cover => !firstRowCovers.has(cover)));
+  const shownRcmdCovers = new Set(rcmd.playlists.map(p => p.imageUrl));
+  assert.ok(featuredCovers.every(cover => !shownRcmdCovers.has(cover)));
 
   const radar = page.sections[3];
   assert.deepEqual(radar.playlists.map(p => p.id), ["2829896389"]);
@@ -1146,14 +1148,14 @@ test("signed-in home falls back cleanly on transient recommend/daily errors, pro
   }, { cookies: { MUSIC_U: "synthetic-session" }, profile: null });
 
   const page = await plugin.home();
-  assert.equal(page.sections[0].title, "精选推荐");
+  assert.equal(page.sections[0].title, "常用入口");
   assert.equal(page.sections[0].links.length, 6);
   assert.deepEqual(page.sections[0].links.map(l => l.page), [
     "daily",
     "radar",
     "daily:categories",
-    "recommendations",
     "record:week",
+    "record:all",
     "cloud:0",
   ]);
   assert.equal(page.sections[0].links[0].subtitle, "今日日推");
@@ -1230,9 +1232,9 @@ test("category daily recommendations require login and map tags to tracks", asyn
 
   const categories = await plugin.browse({ page: "daily:categories" });
   assert.equal(categories.sections[0].title, "曲风");
-  assert.deepEqual(categories.sections[0].links[0], { title: "二次元", subtitle: "曲风日推", page: "daily:tag:10015" });
+  assert.deepEqual(categories.sections[0].links[0], { title: "二次元", page: "daily:tag:10015:1000" });
 
-  const tagPage = await plugin.browse({ page: "daily:tag:10015" });
+  const tagPage = await plugin.browse({ page: "daily:tag:10015:1000" });
   assert.equal(tagPage.title, "二次元 · 分类日推");
   assert.deepEqual(tagPage.sections[0].tracks.map(t => t.id), ["2", "1"]);
 });
@@ -1779,4 +1781,1116 @@ test("song details and static pages are cached per account, never cache failures
   plugin.signOut();
   await plugin.browse({ page: "square" });
   assert.equal(squareCalls, 2, "sign-out must drop cached pages");
+});
+
+// --- v0.2.8 reliability & discovery UX regressions (F1-F13) ---
+
+const fullPrivilege = (id) => ({ id, st: 0, pl: 320000 });
+const signedInSession = (musicU = "synthetic-session", id = "8", name = "Fixture") => ({
+  cookies: { MUSIC_U: musicU },
+  profile: { id, name },
+});
+
+function makeDetailResponse(ids, privilegeFn = fullPrivilege) {
+  return response({
+    code: 200,
+    songs: ids.map((id) => song(id)),
+    privileges: ids.map((id) => privilegeFn(id)),
+  });
+}
+
+function parseManipulateParams(url, init) {
+  if (url.includes("/eapi/")) return decode(init.body).data;
+  return Object.fromEntries(new URLSearchParams(init.body));
+}
+
+// F1 & F13: category daily links include categoryId, omit repetitive subtitles,
+// and send exact query parameters for every tag including legacy daily:tag:<id>.
+test("F1/F13: daily:categories emits tag:category pages without repetitive subtitles and queries exact params", async () => {
+  const { plugin: guest } = await setup(async () => {
+    throw new Error("unexpected guest request");
+  });
+  await assert.rejects(guest.browse({ page: "daily:categories" }), { code: "signIn" });
+  await assert.rejects(guest.browse({ page: "daily:tag:10010:1000" }), { code: "signIn" });
+
+  const catalog = {
+    10010: { name: "民谣", songs: [101, 102] },
+    10004: { name: "电音", songs: [201, 202] },
+    10015: { name: "二次元", songs: [301, 302] },
+  };
+  const requests = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/homepage/daily/song/config/get")) {
+      return response({
+        code: 200,
+        data: {
+          categorys: [
+            {
+              categoryId: 1000,
+              categoryName: "曲风",
+              tagVOList: [
+                { tagId: 10010, tagName: "民谣" },
+                { tagId: 10004, tagName: "电音" },
+                { tagId: 10015, tagName: "二次元" },
+              ],
+            },
+            {
+              categoryId: 1001,
+              categoryName: "情绪",
+              tagVOList: [{ tagId: 20001, tagName: "治愈" }],
+            },
+          ],
+        },
+      });
+    }
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({
+        code: 200,
+        recommend: Array.from({ length: 6 }, (_, i) => ({
+          id: 900 + i,
+          name: `精选合集 ${i}`,
+          picUrl: `http://p1.music.126.net/cat-pool-${i}.jpg`,
+        })),
+      });
+    }
+    if (url.includes("/api/personalized/playlist")) {
+      return response({
+        code: 200,
+        result: Array.from({ length: 6 }, (_, i) => ({
+          id: 950 + i,
+          name: `推荐合集 ${i}`,
+          picUrl: `http://p1.music.126.net/cat-pub-${i}.jpg`,
+        })),
+      });
+    }
+    if (url.includes("/api/homepage/category/daily/song/list")) {
+      const parsed = new URL(url);
+      const source = parsed.searchParams.get("source");
+      const categoryId = parsed.searchParams.get("categoryId");
+      const tagId = parsed.searchParams.get("tagId");
+      const songId = parsed.searchParams.get("songId");
+      requests.push({ source, categoryId, tagId, songId });
+      const entry = catalog[Number(tagId)];
+      return response({
+        code: 200,
+        data: {
+          dailySongs: entry.songs.map((id) => song(id)),
+          tags: {
+            categoryId: Number(categoryId),
+            categoryName: "曲风",
+            tagVOList: [{ tagId: Number(tagId), tagName: entry.name }],
+          },
+        },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const categories = await plugin.browse({ page: "daily:categories" });
+  assert.deepEqual(categories.sections.map((s) => s.title), ["曲风", "情绪"]);
+  assert.deepEqual(
+    categories.sections[0].links.map((l) => [l.title, l.page]),
+    [
+      ["民谣", "daily:tag:10010:1000"],
+      ["电音", "daily:tag:10004:1000"],
+      ["二次元", "daily:tag:10015:1000"],
+    ],
+  );
+  assert.deepEqual(
+    categories.sections[1].links.map((l) => [l.title, l.page]),
+    [["治愈", "daily:tag:20001:1001"]],
+  );
+  for (const link of categories.sections.flatMap((s) => s.links)) {
+    assert.ok(!link.subtitle, `expected no repetitive subtitle on ${link.title}, got ${link.subtitle}`);
+    assert.doesNotMatch(String(link.subtitle || ""), /(曲风|情绪)日推/);
+  }
+
+  for (const [page, tagId, title, expectedTracks] of [
+    ["daily:tag:10010:1000", "10010", "民谣 · 分类日推", ["101", "102"]],
+    ["daily:tag:10004:1000", "10004", "电音 · 分类日推", ["201", "202"]],
+    ["daily:tag:10015:1000", "10015", "二次元 · 分类日推", ["301", "302"]],
+    ["daily:tag:10010:1000", "10010", "民谣 · 分类日推", ["101", "102"]],
+    ["daily:tag:10010", "10010", "民谣 · 分类日推", ["101", "102"]],
+  ]) {
+    const result = await plugin.browse({ page });
+    assert.equal(result.title, title, page);
+    assert.deepEqual(result.sections[0].tracks.map((t) => t.id), expectedTracks, page);
+    assert.deepEqual(requests.at(-1), {
+      source: "homepage",
+      categoryId: "1000",
+      tagId,
+      songId: "0",
+    }, page);
+  }
+});
+
+// F1: disordered multi-tag responses resolve the matching tag; mismatched or
+// incomplete category responses fail explicitly instead of showing wrong tracks.
+test("F1: daily:tag handles disordered multi-tag responses and rejects mismatches or missing payloads", async () => {
+  let payload = {
+    dailySongs: [song(401), song(402)],
+    tags: {
+      categoryId: 1000,
+      categoryName: "曲风",
+      tagVOList: [
+        { tagId: 99999, tagName: "其他" },
+        { tagId: 10010, tagName: "民谣" },
+      ],
+    },
+  };
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/homepage/category/daily/song/list")) {
+      return response({ code: 200, data: payload });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const valid = await plugin.browse({ page: "daily:tag:10010:1000" });
+  assert.equal(valid.title, "民谣 · 分类日推");
+  assert.deepEqual(valid.sections[0].tracks.map((t) => t.id), ["401", "402"]);
+
+  // Legacy 2-segment daily:tag:<tagId> must accept valid responses even when the
+  // server's categoryId is not a multiple of 1000 (e.g. 1001 vs heuristic 2000),
+  // whereas an explicit mismatched categoryId in 3-segment form must reject.
+  payload = {
+    dailySongs: [song(403)],
+    tags: {
+      categoryId: 1001,
+      categoryName: "情绪",
+      tagVOList: [{ tagId: 20001, tagName: "治愈" }],
+    },
+  };
+  const legacyNonMultiple = await plugin.browse({ page: "daily:tag:20001" });
+  assert.equal(legacyNonMultiple.title, "治愈 · 分类日推");
+  assert.deepEqual(legacyNonMultiple.sections[0].tracks.map((t) => t.id), ["403"]);
+  await assert.rejects(
+    plugin.browse({ page: "daily:tag:20001:2000" }),
+    (error) => error.code === "unavailable" && /暂时没拿到这个分类的推荐/.test(error.message),
+  );
+
+  const invalidPayloads = [
+    ["mismatched tag", {
+      dailySongs: [song(501)],
+      tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10015, tagName: "二次元" }] },
+    }],
+    ["mismatched categoryId", {
+      dailySongs: [song(502)],
+      tags: { categoryId: 1001, categoryName: "情绪", tagVOList: [{ tagId: 10010, tagName: "民谣" }] },
+    }],
+    ["whitespace-only tagName", {
+      dailySongs: [song(506)],
+      tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10010, tagName: "   " }] },
+    }],
+    ["missing tags", { dailySongs: [song(503)] }],
+    ["missing tagVOList", {
+      dailySongs: [song(504)],
+      tags: { categoryId: 1000, categoryName: "曲风" },
+    }],
+    ["empty tagVOList", {
+      dailySongs: [song(505)],
+      tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [] },
+    }],
+    ["missing dailySongs", {
+      tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10010, tagName: "民谣" }] },
+    }],
+    ["null dailySongs", {
+      dailySongs: null,
+      tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10010, tagName: "民谣" }] },
+    }],
+    ["non-empty dailySongs with no valid numeric IDs", {
+      dailySongs: [{ name: "Broken Song" }],
+      tags: { categoryId: 1000, categoryName: "曲风", tagVOList: [{ tagId: 10010, tagName: "民谣" }] },
+    }],
+  ];
+  for (const [label, badData] of invalidPayloads) {
+    payload = badData;
+    await assert.rejects(
+      plugin.browse({ page: "daily:tag:10010:1000" }),
+      (error) => {
+        assert.equal(error.code, "unavailable", label);
+        assert.match(error.message, /暂时没拿到这个分类的推荐/, label);
+        return true;
+      },
+    );
+  }
+});
+
+// F2: remote reorder/insert must abort local drag without mutating the playlist,
+// keep rejecting until refreshed, and then allow consecutive moves.
+test("F2: movePlaylistTrack rejects stale order after remote insert without overwriting snapshot and succeeds after refresh", async () => {
+  let serverOrder = [1, 2, 3];
+  const manipulateCalls = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({
+        code: 200,
+        playlist: {
+          id: 5,
+          name: "My List",
+          creator: { userId: 8, nickname: "Fixture" },
+          trackCount: serverOrder.length,
+          trackIds: serverOrder.map((id) => ({ id })),
+        },
+      });
+    }
+    if (url.includes("/playlist/manipulate/tracks")) {
+      const data = parseManipulateParams(url, init);
+      manipulateCalls.push(data);
+      serverOrder = JSON.parse(data.trackIds);
+      return response({ code: 200 });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const initial = await plugin.playlist({ id: "5" });
+  assert.deepEqual(initial.tracks.map((t) => t.id), ["1", "2", "3"]);
+
+  // Simulate another device inserting track 4 at the front.
+  serverOrder = [4, 1, 2, 3];
+  await assert.rejects(
+    plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 }),
+    /歌单已在其他设备更新，请刷新后重新拖动/,
+  );
+  assert.equal(manipulateCalls.length, 0);
+
+  // Repeating before refresh must still reject (snapshot not silently overwritten).
+  await assert.rejects(
+    plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 }),
+    /歌单已在其他设备更新，请刷新后重新拖动/,
+  );
+  assert.equal(manipulateCalls.length, 0);
+
+  const refreshed = await plugin.playlist({ id: "5" });
+  assert.deepEqual(refreshed.tracks.map((t) => t.id), ["4", "1", "2", "3"]);
+
+  await plugin.movePlaylistTrack({ id: "5", from: 0, to: 2 });
+  await plugin.movePlaylistTrack({ id: "5", from: 3, to: 0 });
+  assert.equal(manipulateCalls.length, 2);
+  assert.equal(manipulateCalls[0].op, "update");
+  assert.equal(manipulateCalls[0].trackIds, "[1,2,4,3]");
+  assert.equal(manipulateCalls[1].op, "update");
+  assert.equal(manipulateCalls[1].trackIds, "[3,1,2,4]");
+});
+
+// F2: local removals must update the order snapshot so the next valid drag does
+// not raise a false conflict.
+test("F2: removeFromPlaylist updates order snapshot so subsequent movePlaylistTrack succeeds", async () => {
+  let serverOrder = [10, 20, 30, 40];
+  const manipulateCalls = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({
+        code: 200,
+        playlist: {
+          id: 5,
+          name: "Editable List",
+          creator: { userId: 8, nickname: "Fixture" },
+          trackCount: serverOrder.length,
+          trackIds: serverOrder.map((id) => ({ id })),
+        },
+      });
+    }
+    if (url.includes("/playlist/manipulate/tracks")) {
+      const data = parseManipulateParams(url, init);
+      manipulateCalls.push(data);
+      const ids = JSON.parse(data.trackIds).map(Number);
+      if (data.op === "del") {
+        const removed = new Set(ids);
+        serverOrder = serverOrder.filter((id) => !removed.has(id));
+      } else if (data.op === "update") {
+        serverOrder = ids;
+      }
+      return response({ code: 200 });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  await plugin.playlist({ id: "5" });
+  await plugin.removeFromPlaylist({ id: "5", trackIds: ["20"] });
+  assert.deepEqual(serverOrder, [10, 30, 40]);
+
+  await plugin.movePlaylistTrack({ id: "5", from: 2, to: 0 });
+  assert.equal(manipulateCalls.length, 2);
+  assert.equal(manipulateCalls[0].op, "del");
+  assert.equal(manipulateCalls[1].op, "update");
+  assert.equal(manipulateCalls[1].trackIds, "[40,10,30]");
+});
+
+// F3: trimming the song cache past 4000 entries must happen only after building
+// the current playlist result, both on first load and on reload.
+test("F3: songDetails cache eviction past 4000 entries never marks current playlist tracks unavailable", async () => {
+  const lists = new Map([
+    ["1", Array.from({ length: 1000 }, (_, i) => i + 1)],
+    ["2", Array.from({ length: 1000 }, (_, i) => i + 1001)],
+    ["3", Array.from({ length: 1000 }, (_, i) => i + 2001)],
+    ["4", Array.from({ length: 1000 }, (_, i) => i + 3001)],
+    ["5", [...Array.from({ length: 999 }, (_, i) => i + 1), 4001]],
+  ]);
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("/api/v6/playlist/detail")) {
+      const id = new URL(url).searchParams.get("id");
+      const ids = lists.get(id);
+      return response({
+        code: 200,
+        playlist: {
+          id: Number(id),
+          name: `List ${id}`,
+          trackCount: ids.length,
+          trackIds: ids.map((tid) => ({ id: tid })),
+        },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  for (const id of ["1", "2", "3", "4"]) {
+    const loaded = await plugin.playlist({ id });
+    assert.equal(loaded.tracks.filter((t) => t.unavailable).length, 0, `list ${id}`);
+  }
+
+  const expectedIds = lists.get("5").map(String);
+  const fifthFirst = await plugin.playlist({ id: "5" });
+  assert.deepEqual(fifthFirst.tracks.map((t) => t.id), expectedIds);
+  assert.equal(fifthFirst.tracks.filter((t) => t.unavailable).length, 0, "first load of list 5");
+
+  const fifthReload = await plugin.playlist({ id: "5" });
+  assert.deepEqual(fifthReload.tracks.map((t) => t.id), expectedIds);
+  assert.equal(fifthReload.tracks.filter((t) => t.unavailable).length, 0, "reload of list 5");
+});
+
+// F4: expired cached song records must not mask tracks omitted from a fresh
+// detail response after the 5-minute TTL elapses.
+test("F4: expired songDetails cache does not mask freshly removed tracks", async (t) => {
+  let now = 1700000000000;
+  t.mock.method(Date, "now", () => now);
+  let detailCalls = 0;
+  let presentIds = new Set([42, 43]);
+  let trackOrder = [42];
+
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({
+        code: 200,
+        playlist: {
+          id: 10,
+          name: "Expiring",
+          trackCount: trackOrder.length,
+          trackIds: trackOrder.map((id) => ({ id })),
+        },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      detailCalls++;
+      const requested = JSON.parse(data.c).map((item) => item.id);
+      const present = requested.filter((id) => presentIds.has(id));
+      return makeDetailResponse(present);
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const initial = await plugin.playlist({ id: "10" });
+  assert.equal(initial.tracks[0].id, "42");
+  assert.equal(initial.tracks[0].unavailable, false);
+  assert.equal(detailCalls, 1);
+
+  now += 310_000;
+  presentIds = new Set();
+  const afterExpiry = await plugin.playlist({ id: "10" });
+  assert.equal(detailCalls, 2);
+  assert.equal(afterExpiry.tracks.length, 1);
+  assert.equal(afterExpiry.tracks[0].id, "42");
+  assert.equal(afterExpiry.tracks[0].unavailable, true);
+
+  // Also verify partial removal keeps order and only marks the missing track unavailable.
+  trackOrder = [42, 43];
+  presentIds = new Set([42, 43]);
+  const bothPresent = await plugin.playlist({ id: "10" });
+  assert.deepEqual(bothPresent.tracks.map((tr) => [tr.id, tr.unavailable]), [["42", false], ["43", false]]);
+
+  now += 310_000;
+  presentIds = new Set([43]);
+  const partial = await plugin.playlist({ id: "10" });
+  assert.deepEqual(partial.tracks.map((tr) => [tr.id, tr.unavailable]), [["42", true], ["43", false]]);
+});
+
+// F3/F4: song privilege cache entries are isolated per session object.
+test("F3/F4: songDetails cache is isolated across sign-out and account switch", async () => {
+  const detailUsers = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("unikey")) return response({ code: 200, unikey: "synthetic-qr" });
+    if (url.includes("qrcode/client/login")) {
+      return response({ code: 803 }, ["MUSIC_U=synthetic-b; Path=/"]);
+    }
+    if (url.includes("account/get")) {
+      const isB = init.headers?.Cookie?.includes("synthetic-b");
+      return response({
+        code: 200,
+        profile: { userId: isB ? 2 : 1, nickname: isB ? "User B" : "User A" },
+      });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({
+        code: 200,
+        playlist: { id: 20, name: "Shared", trackCount: 1, trackIds: [{ id: 77 }] },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/v3/song/detail");
+      const musicU = data.header.MUSIC_U || "guest";
+      detailUsers.push(musicU);
+      const pl = musicU === "synthetic-a" ? 320000 : 0;
+      return makeDetailResponse([77], (id) => ({ id, st: 0, pl }));
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession("synthetic-a", "1", "User A"));
+
+  const userA = await plugin.playlist({ id: "20" });
+  assert.equal(userA.tracks[0].unavailable, false);
+
+  plugin.signOut();
+  const guest = await plugin.playlist({ id: "20" });
+  assert.equal(guest.tracks[0].unavailable, true);
+
+  assert.equal((await plugin.signIn()).id, "2");
+  const userB = await plugin.playlist({ id: "20" });
+  assert.equal(userB.tracks[0].unavailable, true);
+  assert.deepEqual(detailUsers, ["synthetic-a", "guest", "synthetic-b"]);
+});
+
+// F5: guest home prioritizes public playlists and public browse links ahead of
+// clearly labeled login-gated entries while making only one request and keeping
+// all 6 link covers distinct from every displayed playlist across pool sizes.
+test("F5: guest home prioritizes public discovery before login-gated links with unique non-overlapping covers", async () => {
+  const placeholder = "http://p2.music.126.net/obj/wo3DlcOGw6DClTvDisK1/emptyPlaylist.png";
+  for (const [total, expectedShown] of [[20, 12], [26, 18], [36, 24]]) {
+    let calls = 0;
+    const { plugin } = await setup(async (url) => {
+      calls++;
+      assert.ok(url.includes("/api/personalized/playlist"), `unexpected guest request: ${url}`);
+      return response({
+        code: 200,
+        result: Array.from({ length: total }, (_, i) => ({
+          id: 500 + i,
+          name: `Public Playlist ${i}`,
+          // Inject emptyPlaylist.png into the first spare slot of the 36-item pool to verify filtering.
+          picUrl: total === 36 && i === expectedShown ? placeholder : `http://p1.music.126.net/guest-${i}.jpg`,
+        })),
+      });
+    });
+
+    const page = await plugin.home();
+    assert.equal(calls, 1, `total=${total}`);
+    assert.equal(page.sections[0].title, "推荐歌单", `total=${total}`);
+    assert.equal(page.sections[0].playlists.length, expectedShown, `total=${total}`);
+    assert.equal(page.sections[1].title, "探索音乐", `total=${total}`);
+    assert.deepEqual(page.sections[1].links.map((l) => l.page), ["square", "charts"], `total=${total}`);
+    const gated = page.sections.at(-1);
+    assert.equal(gated.title, "登录后可用", `total=${total}`);
+    assert.deepEqual(gated.links.map((l) => l.page), ["daily", "radar", "record:week", "cloud:0"], `total=${total}`);
+
+    const allLinks = page.sections.filter((s) => s.links).flatMap((s) => s.links);
+    assert.equal(allLinks.length, 6, `total=${total}`);
+    const displayedCovers = new Set(page.sections[0].playlists.map((p) => p.imageUrl));
+    const linkCovers = allLinks.map((l) => l.imageUrl);
+    assert.ok(
+      linkCovers.every((url) => url && !url.includes("emptyPlaylist.png") && !displayedCovers.has(url)),
+      `total=${total} links overlapped displayed playlists or used placeholder`,
+    );
+    assert.equal(new Set(linkCovers).size, 6, `total=${total}`);
+  }
+});
+
+// F6, F8, F13: signed-in home renames section to 常用入口, removes duplicate
+// recommendations link, shortens copy, and excludes ALL 12 displayed playlist
+// covers (including #7–#12) from quick-link cover selection.
+test("F6/F8/F13: signed-in home uses 常用入口, omits duplicate recommendations link, and deduplicates covers against all 12 playlists", async () => {
+  const buildSignedInHome = async ({ includeArtistCard }) => {
+    const personalized = Array.from({ length: 14 }, (_, i) => ({
+      id: 6725424330 + i,
+      name: `推荐歌单 ${i + 1}`,
+      picUrl: `http://p1.music.126.net/rcmd-${i + 1}.jpg`,
+    }));
+    const { plugin } = await setup(async (url, init) => {
+      if (url.includes("/api/v3/discovery/recommend/songs")) {
+        return response({
+          code: 200,
+          data: {
+            dailySongs: [{
+              ...song(100),
+              al: { id: 100, name: "Hero", picUrl: "http://p1.music.126.net/hero.jpg" },
+            }],
+          },
+        });
+      }
+      if (url.includes("/api/v1/discovery/recommend/resource")) {
+        return response({
+          code: 200,
+          recommend: [
+            { id: 3136952023, name: "私人雷达", picUrl: "http://p1.music.126.net/radar.jpg" },
+            ...personalized,
+          ],
+        });
+      }
+      if (url.includes("/api/batch")) {
+        const placeholder = "http://p2.music.126.net/obj/wo3DlcOGw6DClTvDisK1/emptyPlaylist.png";
+        const items = [
+          { moduleType: "daily_song_rec", title: "今日日推", coverUrl: "http://p1.music.126.net/daily-card.jpg" },
+          {
+            moduleType: "radar",
+            title: "今日雷达",
+            // Verify emptyPlaylist.png on radar card is stripped and replaced from clean pool.
+            coverUrl: includeArtistCard ? "http://p1.music.126.net/radar-card.jpg" : placeholder,
+          },
+          { moduleType: "fm", title: "Placeholder Spare", coverUrl: placeholder },
+          // Deliberately put duplicates of playlists #7-#12 ahead of clean spares.
+          ...Array.from({ length: 6 }, (_, i) => ({
+            moduleType: "fm",
+            title: `Dup ${i + 7}`,
+            coverUrl: `http://p1.music.126.net/rcmd-${i + 7}.jpg`,
+          })),
+          ...Array.from({ length: 6 }, (_, i) => ({
+            moduleType: "user_like",
+            title: `Clean ${i + 1}`,
+            coverUrl: `http://p1.music.126.net/clean-${i + 1}.jpg`,
+          })),
+        ];
+        if (includeArtistCard) {
+          items.splice(2, 0, {
+            moduleType: "artist_playlist",
+            resourceId: "777888",
+            coverText: "歌手精选",
+            title: "专属 Mili 精选",
+            coverUrl: "http://p1.music.126.net/artist-card.jpg",
+          });
+        }
+        return response({
+          code: 200,
+          "/api/pc/daily/rcmd/block": { code: 200, data: { items } },
+          "/api/homepage/block/page": { code: 200, data: { blocks: [] } },
+          "/api/pc/customize/block/page": { code: 200, data: { blocks: [] } },
+          "/api/pc/recent/listen/list": { code: 200, data: { resources: [] } },
+        });
+      }
+      if (url.includes("/eapi/")) {
+        const { path } = decode(init.body);
+        assert.equal(path, "/api/v3/song/detail");
+        return response({
+          code: 200,
+          songs: [{ ...song(100), al: { id: 100, name: "Hero", picUrl: "http://p1.music.126.net/hero.jpg" } }],
+          privileges: [fullPrivilege(100)],
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    }, signedInSession());
+    return plugin.home();
+  };
+
+  for (const includeArtistCard of [true, false]) {
+    const page = await buildSignedInHome({ includeArtistCard });
+    assert.equal(page.sections[0].title, "每日推荐");
+    const heroCover = page.sections[0].tracks[0].album.imageUrl;
+
+    const entries = page.sections[1];
+    assert.equal(entries.title, "常用入口");
+    assert.equal(entries.links.length, 6);
+    assert.deepEqual(entries.links.map((l) => l.page), [
+      "radar",
+      includeArtistCard ? "playlist:777888" : "charts",
+      "daily:categories",
+      "record:week",
+      "record:all",
+      "cloud:0",
+    ]);
+    assert.equal(entries.links.some((l) => l.page === "recommendations"), false);
+    assert.equal(entries.links[2].subtitle, "按风格和场景听");
+    assert.equal(entries.links[3].title, "本周排行");
+    assert.equal(entries.links[4].title, "总排行");
+
+    const rcmd = page.sections[2];
+    assert.equal(rcmd.title, "推荐歌单");
+    assert.equal(rcmd.morePage, "recommendations");
+    assert.equal(rcmd.playlists.length, 12);
+
+    const linkCovers = entries.links.map((l) => l.imageUrl);
+    const shownPlaylistCovers = new Set(rcmd.playlists.slice(0, 12).map((p) => p.imageUrl));
+    assert.ok(linkCovers.every((cover) => cover && !cover.includes("emptyPlaylist.png")));
+    assert.equal(new Set(linkCovers).size, 6);
+    assert.equal(linkCovers.includes(heroCover), false);
+    assert.ok(linkCovers.every((cover) => !shownPlaylistCovers.has(cover)));
+  }
+
+  // Fallback signed-in home when daily and recommend/resource fail transiently.
+  const { plugin: fallbackPlugin } = await setup(async (url) => {
+    if (url.includes("/api/v3/discovery/recommend/songs")) return { ok: false, status: 500 };
+    if (url.includes("/api/v1/discovery/recommend/resource")) return { ok: false, status: 500 };
+    if (url.includes("/api/batch")) {
+      return response({
+        code: 200,
+        "/api/homepage/block/page": {
+          code: 200,
+          data: {
+            blocks: [{
+              blockCode: "HOMEPAGE_BLOCK_PLAYLIST_RCMD",
+              creatives: Array.from({ length: 14 }, (_, i) => ({
+                uiElement: {
+                  mainTitle: { title: `备选歌单 ${i + 1}` },
+                  image: { imageUrl: `http://p1.music.126.net/fb-${i + 1}.jpg` },
+                },
+                resources: [{ resourceId: String(5239031400 + i) }],
+              })),
+            }],
+          },
+        },
+        "/api/pc/daily/rcmd/block": {
+          code: 200,
+          data: {
+            items: [
+              { moduleType: "daily_song_rec", title: "今日日推", coverUrl: "http://p1.music.126.net/fb-daily.jpg" },
+              { moduleType: "radar", title: "今日雷达", coverUrl: "http://p1.music.126.net/fb-radar.jpg" },
+              ...Array.from({ length: 6 }, (_, i) => ({
+                moduleType: "fm",
+                title: `Dup FB ${i + 7}`,
+                coverUrl: `http://p1.music.126.net/fb-${i + 7}.jpg`,
+              })),
+              ...Array.from({ length: 6 }, (_, i) => ({
+                moduleType: "user_like",
+                title: `Clean FB ${i + 1}`,
+                coverUrl: `http://p1.music.126.net/fb-clean-${i + 1}.jpg`,
+              })),
+            ],
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const fallbackPage = await fallbackPlugin.home();
+  const fallbackEntries = fallbackPage.sections[0];
+  assert.equal(fallbackEntries.title, "常用入口");
+  assert.equal(fallbackEntries.links.length, 6);
+  assert.deepEqual(fallbackEntries.links.map((l) => l.page), [
+    "daily",
+    "radar",
+    "daily:categories",
+    "record:week",
+    "record:all",
+    "cloud:0",
+  ]);
+  assert.equal(fallbackEntries.links.some((l) => l.page === "recommendations"), false);
+  assert.equal(fallbackEntries.links[2].subtitle, "按风格和场景听");
+  assert.equal(fallbackEntries.links[3].title, "本周排行");
+  assert.equal(fallbackEntries.links[4].title, "总排行");
+
+  const fallbackRcmd = fallbackPage.sections.find((s) => s.title === "推荐歌单");
+  assert.equal(fallbackRcmd.playlists.length, 12);
+  const fallbackLinkCovers = fallbackEntries.links.map((l) => l.imageUrl);
+  const fallbackShownCovers = new Set(fallbackRcmd.playlists.slice(0, 12).map((p) => p.imageUrl));
+  assert.ok(fallbackLinkCovers.every(Boolean));
+  assert.equal(new Set(fallbackLinkCovers).size, 6);
+  assert.ok(fallbackLinkCovers.every((cover) => !fallbackShownCovers.has(cover)));
+});
+
+// F7: daily:categories matches playlist covers semantically instead of taking
+// covers sequentially, never uses emptyPlaylist.png, and keeps covers unique.
+test("F7: daily:categories assigns semantic covers, filters emptyPlaylist.png, and keeps covers unique", async () => {
+  const placeholder = "http://p2.music.126.net/obj/wo3DlcOGw6DClTvDisK1/emptyPlaylist.png";
+  const richPool = [
+    { id: 900, name: "空白占位歌单", picUrl: placeholder },
+    { id: 901, name: "电子合成器浪潮", picUrl: "http://p1.music.126.net/synthwave.jpg" },
+    { id: 902, name: "华语民谣木吉他精选", picUrl: "http://p1.music.126.net/folk.jpg" },
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: 910 + i,
+      name: `精选合集 ${i + 1}`,
+      picUrl: `http://p1.music.126.net/misc-${i + 1}.jpg`,
+    })),
+  ];
+  const tags = [
+    { tagId: 10010, tagName: "民谣" },
+    { tagId: 10004, tagName: "电音" },
+    { tagId: 10001, tagName: "轻音乐" },
+    { tagId: 10002, tagName: "古典" },
+    { tagId: 10003, tagName: "说唱" },
+    { tagId: 10005, tagName: "爵士" },
+    { tagId: 10006, tagName: "金属" },
+    { tagId: 10007, tagName: "蓝调" },
+  ];
+  const { plugin } = await setup(async (url) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/homepage/daily/song/config/get")) {
+      return response({
+        code: 200,
+        data: { categorys: [{ categoryId: 1000, categoryName: "曲风", tagVOList: tags }] },
+      });
+    }
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({ code: 200, recommend: richPool });
+    }
+    if (url.includes("/api/personalized/playlist")) {
+      return response({ code: 200, result: richPool });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const page = await plugin.browse({ page: "daily:categories" });
+  const links = page.sections[0].links;
+  assert.equal(links.length, tags.length);
+  assert.equal(new URL(links.find((l) => l.title === "民谣").imageUrl).pathname, "/folk.jpg");
+  assert.equal(new URL(links.find((l) => l.title === "电音").imageUrl).pathname, "/synthwave.jpg");
+  assert.ok(links.every((l) => l.imageUrl && !l.imageUrl.includes("emptyPlaylist.png")));
+  assert.equal(new Set(links.map((l) => l.imageUrl)).size, tags.length);
+
+  // Even when upstream only returns emptyPlaylist.png placeholders, never emit them.
+  const onlyPlaceholder = [{ id: 999, name: "华语民谣", picUrl: placeholder }];
+  const { plugin: sparse } = await setup(async (url) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/homepage/daily/song/config/get")) {
+      return response({
+        code: 200,
+        data: { categorys: [{ categoryId: 1000, categoryName: "曲风", tagVOList: tags.slice(0, 2) }] },
+      });
+    }
+    if (url.includes("/api/v1/discovery/recommend/resource")) {
+      return response({ code: 200, recommend: onlyPlaceholder });
+    }
+    if (url.includes("/api/personalized/playlist")) {
+      return response({ code: 200, result: onlyPlaceholder });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  const sparsePage = await sparse.browse({ page: "daily:categories" });
+  for (const link of sparsePage.sections[0].links) {
+    assert.ok(!String(link.imageUrl || "").includes("emptyPlaylist.png"));
+  }
+});
+
+// F9: savePlaylist must invalidate cached charts so subscribe/unsubscribe
+// state updates immediately on reopen.
+test("F9: savePlaylist invalidates cached charts page for both subscribe and unsubscribe", async () => {
+  let saved = false;
+  let chartCalls = 0;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/toplist/detail")) {
+      chartCalls++;
+      return response({
+        code: 200,
+        list: [{ id: 19723756, name: "飙升榜", ToplistType: "S", subscribed: saved }],
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path } = decode(init.body);
+      if (path === "/api/playlist/subscribe") { saved = true; return response({ code: 200 }); }
+      if (path === "/api/playlist/unsubscribe") { saved = false; return response({ code: 200 }); }
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession());
+
+  assert.equal((await plugin.browse({ page: "charts" })).sections[0].playlists[0].saved, false);
+  assert.equal(chartCalls, 1);
+
+  await plugin.savePlaylist({ id: "19723756", on: true });
+  assert.equal((await plugin.browse({ page: "charts" })).sections[0].playlists[0].saved, true);
+  assert.equal(chartCalls, 2);
+
+  await plugin.savePlaylist({ id: "19723756", on: false });
+  assert.equal((await plugin.browse({ page: "charts" })).sections[0].playlists[0].saved, false);
+  assert.equal(chartCalls, 3);
+});
+
+// F9: all user write operations invalidate the active session's page cache
+// without clearing another session's cache entry.
+test("F9: saveAlbum, followArtist, like, and movePlaylistTrack invalidate active session cache without clearing another session's cache", async () => {
+  let chartCalls = 0;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+    }
+    if (url.includes("/api/toplist/detail")) {
+      chartCalls++;
+      return response({ code: 200, list: [{ id: 19723756, name: "飙升榜", ToplistType: "S" }] });
+    }
+    if (url.includes("/api/v6/playlist/detail")) {
+      return response({
+        code: 200,
+        playlist: { id: 9, name: "List", creator: { userId: 8 }, trackCount: 3, trackIds: [{ id: 10 }, { id: 20 }, { id: 30 }] },
+      });
+    }
+    if (url.includes("/eapi/")) {
+      const { path, data } = decode(init.body);
+      if (path === "/api/v3/song/detail") return makeDetailResponse(JSON.parse(data.c).map((x) => x.id));
+      if (["/api/album/sub", "/api/artist/sub", "/api/radio/like", "/api/playlist/manipulate/tracks"].includes(path)) {
+        return response({ code: 200 });
+      }
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession("synthetic-a", "8", "Fixture"));
+
+  await plugin.playlist({ id: "9" });
+  await plugin.browse({ page: "charts" });
+  assert.equal(chartCalls, 1);
+
+  await plugin.saveAlbum({ id: "101", on: true });
+  await plugin.browse({ page: "charts" });
+  assert.equal(chartCalls, 2, "saveAlbum must invalidate charts cache");
+
+  await plugin.followArtist({ id: "5", on: true });
+  await plugin.browse({ page: "charts" });
+  assert.equal(chartCalls, 3, "followArtist must invalidate charts cache");
+
+  await plugin.like({ id: "10", on: true });
+  await plugin.browse({ page: "charts" });
+  assert.equal(chartCalls, 4, "like must invalidate charts cache");
+
+  await plugin.movePlaylistTrack({ id: "9", from: 2, to: 0 });
+  await plugin.browse({ page: "charts" });
+  assert.equal(chartCalls, 5, "movePlaylistTrack must invalidate charts cache");
+
+  // Session isolation: a stale in-flight write from session A must never wipe session B's cache.
+  let releaseStale;
+  let staleStarted;
+  const started = new Promise((resolve) => { staleStarted = resolve; });
+  const gate = new Promise((resolve) => { releaseStale = resolve; });
+  let squareCalls = 0;
+  const { plugin: isolated } = await setup(async (url, init) => {
+    if (url.includes("unikey")) return response({ code: 200, unikey: "synthetic-qr" });
+    if (url.includes("qrcode/client/login")) return response({ code: 803 }, ["MUSIC_U=synthetic-b; Path=/"]);
+    if (url.includes("account/get")) {
+      const isB = init.headers?.Cookie?.includes("synthetic-b");
+      return response({ code: 200, profile: { userId: isB ? 2 : 1, nickname: isB ? "User B" : "User A" } });
+    }
+    if (url.includes("/api/playlist/highquality/tags")) {
+      squareCalls++;
+      return response({ code: 200, tags: [] });
+    }
+    if (url.includes("/api/playlist/highquality/list")) {
+      return response({ code: 200, more: false, playlists: [] });
+    }
+    if (url.includes("/eapi/")) {
+      const { path } = decode(init.body);
+      if (path === "/api/album/sub") {
+        staleStarted();
+        await gate;
+        return response({ code: 200 });
+      }
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  }, signedInSession("synthetic-a", "1", "User A"));
+
+  await isolated.browse({ page: "square" });
+  assert.equal(squareCalls, 1);
+  const staleWrite = isolated.saveAlbum({ id: "101", on: true });
+  await started;
+  assert.equal((await isolated.signIn()).id, "2");
+  await isolated.browse({ page: "square" });
+  assert.equal(squareCalls, 2);
+
+  releaseStale();
+  await assert.rejects(staleWrite, /账号状态已改变/);
+  await isolated.browse({ page: "square" });
+  assert.equal(squareCalls, 2, "session A's stale write must not invalidate session B's cached square page");
+});
+
+// F10: a transient offline failure when hydrating station covers must not lock
+// stations() into blank covers forever.
+test("F10: stations retries cover hydration after an offline failure", async () => {
+  let online = false;
+  let calls = 0;
+  const { plugin } = await setup(async (url) => {
+    calls++;
+    assert.ok(url.includes("/api/personalized/playlist"));
+    if (!online) throw new Error("synthetic offline error");
+    return response({
+      code: 200,
+      result: Array.from({ length: 12 }, (_, i) => ({
+        id: 700 + i,
+        name: `Station Cover ${i}`,
+        picUrl: `http://p1.music.126.net/st-${i}.jpg`,
+      })),
+    });
+  });
+
+  const offlineStations = await plugin.stations();
+  assert.equal(offlineStations.length, 10);
+  assert.ok(offlineStations.every((s) => s.imageUrl === ""));
+  assert.equal(calls, 1);
+
+  online = true;
+  const recoveredStations = await plugin.stations();
+  assert.equal(recoveredStations.length, 10);
+  assert.equal(calls, 2);
+  assert.ok(recoveredStations.every((s) => s.imageUrl.startsWith("https://p1.music.126.net/")));
+  assert.equal(new Set(recoveredStations.map((s) => s.imageUrl)).size, 10);
+});
+
+// F11: square:tag pagination must stop when upstream returns a stagnant,
+// non-decreasing, or missing lasttime cursor even if more === true.
+test("F11: square:tag pagination guards against stagnant or non-decreasing lasttime cursors", async () => {
+  const playlistItem = { id: 88, name: "Pop List", coverImgUrl: "http://p1.music.126.net/pop.jpg" };
+  for (const [label, page, more, lasttime, expected] of [
+    ["same cursor", "square:tag:Pop:500", true, 500, ""],
+    ["increasing cursor", "square:tag:Pop:500", true, 600, ""],
+    ["missing zero cursor", "square:tag:Pop:500", true, 0, ""],
+    ["decreasing cursor", "square:tag:Pop:500", true, 400, "square:tag:Pop:400"],
+    ["first page positive cursor", "square:tag:Pop:0", true, 500, "square:tag:Pop:500"],
+  ]) {
+    const { plugin } = await setup(async (url) => {
+      if (url.includes("/api/playlist/highquality/list")) {
+        return response({ code: 200, more, lasttime, playlists: [playlistItem] });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    const result = await plugin.browse({ page });
+    assert.equal(result.sections[0].morePage, expected, label);
+  }
+  const { plugin: badCursorPlugin } = await setup(async () => {
+    throw new Error("should not fetch for malformed cursor");
+  });
+  await assert.rejects(
+    badCursorPlugin.browse({ page: "square:tag:Pop:abc" }),
+    { code: "unsupported" },
+  );
+});
+
+// F12: when preferHires is enabled and lossless is requested, missing or trial
+// Hi-Res responses automatically fall back to standard lossless FLAC.
+test("F12: preferHires falls back from missing or trial hires to lossless, and rejects when both fail", async () => {
+  for (const [label, hiresItem, losslessItem, expectedOk] of [
+    [
+      "404 hires falls back to lossless",
+      { id: 42, code: 404, url: null },
+      { id: 42, code: 200, url: "http://m1.music.126.net/lossless.flac", type: "flac", level: "lossless", size: 2048, freeTrialInfo: null },
+      true,
+    ],
+    [
+      "trial hires falls back to full lossless",
+      { id: 42, code: 200, url: "https://m1.music.126.net/trial.flac", type: "flac", level: "hires", freeTrialInfo: { start: 0, end: 30 } },
+      { id: 42, code: 200, url: "http://m1.music.126.net/lossless.flac", type: "flac", level: "lossless", size: 2048, freeTrialInfo: null },
+      true,
+    ],
+    [
+      "both missing URLs reject unavailable",
+      { id: 42, code: 404, url: null },
+      { id: 42, code: 404, url: null },
+      false,
+    ],
+    [
+      "both trials reject unavailable",
+      { id: 42, code: 200, url: "https://m1.music.126.net/hires-trial.flac", type: "flac", level: "hires", freeTrialInfo: { start: 0, end: 30 } },
+      { id: 42, code: 200, url: "https://m1.music.126.net/lossless-trial.flac", type: "flac", level: "lossless", freeTrialInfo: { start: 0, end: 30 } },
+      false,
+    ],
+  ]) {
+    const requestedLevels = [];
+    const { plugin } = await setup(async (_url, init) => {
+      const { path, data } = decode(init.body);
+      assert.equal(path, "/api/song/enhance/player/url/v1", label);
+      assert.equal(data.encodeType, "flac", label);
+      requestedLevels.push(data.level);
+      return response({
+        code: 200,
+        data: [data.level === "hires" ? hiresItem : losslessItem],
+      });
+    }, signedInSession(), { preferHires: "true" });
+
+    if (expectedOk) {
+      const audio = await plugin.stream({ id: "42", quality: "lossless" });
+      assert.deepEqual(requestedLevels, ["hires", "lossless"], label);
+      assert.equal(audio.url, "https://m1.music.126.net/lossless.flac", label);
+      assert.equal(audio.type, "flac", label);
+      assert.equal(audio.quality, "lossless", label);
+    } else {
+      await assert.rejects(plugin.stream({ id: "42", quality: "lossless" }), { code: "unavailable" }, label);
+      assert.deepEqual(requestedLevels, ["hires", "lossless"], label);
+    }
+  }
+});
+
+// F12: risk-control (-460) and auth expiry (301) must retain existing retry /
+// signIn behavior instead of silently downgrading from hires to lossless.
+test("F12: preferHires does not fall back to lossless on -460 or 301", async (t) => {
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => (
+    ms === 1000 ? (fn(), 0) : realSetTimeout(fn, ms, ...args)
+  ));
+
+  const riskLevels = [];
+  const { plugin: riskPlugin } = await setup(async (_url, init) => {
+    const { data } = decode(init.body);
+    riskLevels.push(data.level);
+    return response({ code: -460 });
+  }, signedInSession(), { preferHires: "true" });
+  await assert.rejects(riskPlugin.stream({ id: "42", quality: "lossless" }), { neteaseCode: -460 });
+  assert.deepEqual(riskLevels, ["hires", "hires"]);
+
+  const recoverLevels = [];
+  const { plugin: recoverPlugin } = await setup(async (_url, init) => {
+    const { data } = decode(init.body);
+    recoverLevels.push(data.level);
+    if (recoverLevels.length === 1) return response({ code: -460 });
+    return response({
+      code: 200,
+      data: [{ id: 42, code: 200, url: "https://m1.music.126.net/hires.flac", type: "flac", level: "hires", freeTrialInfo: null }],
+    });
+  }, signedInSession(), { preferHires: "true" });
+  const recovered = await recoverPlugin.stream({ id: "42", quality: "lossless" });
+  assert.deepEqual(recoverLevels, ["hires", "hires"]);
+  assert.equal(recovered.url, "https://m1.music.126.net/hires.flac");
+
+  const authLevels = [];
+  const { plugin: authPlugin, storage } = await setup(async (_url, init) => {
+    const { data } = decode(init.body);
+    authLevels.push(data.level);
+    return response({ code: 301 });
+  }, signedInSession(), { preferHires: "true" });
+  await assert.rejects(authPlugin.stream({ id: "42", quality: "lossless" }), { code: "signIn" });
+  assert.deepEqual(authLevels, ["hires"]);
+  assert.equal(storage.has("session"), false);
 });
