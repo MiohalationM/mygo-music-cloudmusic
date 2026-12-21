@@ -821,7 +821,7 @@ test("podcast repeated offsets recover only with a complete bounded prefix", asy
 
 // The session can change after request() validates it but before its caller resumes.
 test("stream completion rejects a sign-out queued while persisting its response", async () => {
-  const {plugin,storage}=await setup(async()=>response({code:200,data:[{id:1,code:200,url:'https://m1.music.126.net/song.mp3',type:'mp3'}]}),{cookies:{MUSIC_U:'synthetic'},profile:null});
+  const {plugin,storage}=await setup(async()=>response({code:200,data:[{id:1,code:200,url:'https://m1.music.126.net/song.mp3',type:'mp3'}]}, ["NMTID=renewed; Path=/"]),{cookies:{MUSIC_U:'synthetic'},profile:null});
   const persist=host.storage.set;
   host.storage.set=(key,value)=>{persist(key,value);if(key==='session')queueMicrotask(()=>plugin.signOut());};
   const pending=[plugin.stream({id:'1'}),plugin.stream({id:'1'})];
@@ -1599,7 +1599,8 @@ test("square caps featured playlists at 18, matches non-overlapping category cov
 
 test("charts groups official/genre/global charts, filters sponsored charts, and deduplicates", async () => {
   const { plugin } = await setup(async (url) => {
-    if (url.includes("/api/toplist/detail")) {
+    if (url.endsWith("/api/toplist/detail/v2")) return response({ code: 200, data: [] });
+    if (url.endsWith("/api/toplist/detail")) {
       return response({
         code: 200,
         list: [
@@ -1759,7 +1760,8 @@ test("song details and static pages are cached per account, never cache failures
     if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
     if (url.includes("/api/playlist/highquality/tags")) { squareCalls++; return response({ code: 200, tags: [] }); }
     if (url.includes("/api/playlist/highquality/list")) return response({ code: 200, more: false, playlists: [] });
-    if (url.includes("/api/toplist/detail")) {
+    if (url.endsWith("/api/toplist/detail/v2")) return response({ code: 200, data: [] });
+    if (url.endsWith("/api/toplist/detail")) {
       chartCalls++;
       if (failChartsOnce) { failChartsOnce = false; throw new Error("synthetic outage"); }
       return response({ code: 200, list: [{ id: 1, name: "飙升榜", ToplistType: "S" }] });
@@ -2079,6 +2081,7 @@ test("F1: daily:tag caches successes across repeat opens, expires at 06:00 UTC+8
     }
     if (url.includes("/eapi/")) {
       const { path, data } = decode(init.body);
+      if (path === "/api/album/sub") return response({ code: 200 });
       assert.equal(path, "/api/v3/song/detail");
       return makeDetailResponse(JSON.parse(data.c).map((item) => item.id));
     }
@@ -2096,6 +2099,7 @@ test("F1: daily:tag caches successes across repeat opens, expires at 06:00 UTC+8
 
   // Reopening 1 minute later (05:59 UTC+8) reuses cache without calling the API.
   nowMs += 60 * 1000;
+  await plugin.saveAlbum({ id: "123", on: true });
   const cached = await plugin.browse({ page: "daily:tag:10015:1000" });
   assert.equal(calls, 2);
   assert.deepEqual(cached.sections[0].tracks.map((tr) => tr.id), ["701"]);
@@ -3090,7 +3094,8 @@ test("F9: savePlaylist invalidates cached charts page for both subscribe and uns
     if (url.includes("account/get")) {
       return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
     }
-    if (url.includes("/api/toplist/detail")) {
+    if (url.endsWith("/api/toplist/detail/v2")) return response({ code: 200, data: [] });
+    if (url.endsWith("/api/toplist/detail")) {
       chartCalls++;
       return response({
         code: 200,
@@ -3125,7 +3130,8 @@ test("F9: saveAlbum, followArtist, like, and movePlaylistTrack invalidate active
     if (url.includes("account/get")) {
       return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
     }
-    if (url.includes("/api/toplist/detail")) {
+    if (url.endsWith("/api/toplist/detail/v2")) return response({ code: 200, data: [] });
+    if (url.endsWith("/api/toplist/detail")) {
       chartCalls++;
       return response({ code: 200, list: [{ id: 19723756, name: "飙升榜", ToplistType: "S" }] });
     }
@@ -3365,4 +3371,256 @@ test("F12: preferHires does not fall back to lossless on -460 or 301", async (t)
   await assert.rejects(authPlugin.stream({ id: "42", quality: "lossless" }), { code: "signIn" });
   assert.deepEqual(authLevels, ["hires"]);
   assert.equal(storage.has("session"), false);
+});
+
+test("charts prefer playable v2 categories, retain metadata and fill gaps from legacy", async () => {
+  const chart = (id, name) => ({ id, name, targetType: "PLAYLIST", canPlay: true });
+  const style = { ...chart(1, "欧美R&B榜"), coverUrl: "https://p2.music.126.net/style.jpg" };
+  const seen = [];
+  const { plugin } = await setup(async url => {
+    const path = new URL(url).pathname;
+    seen.push(path);
+    if (path === "/api/toplist/detail/v2") return response({ code: 200, data: [
+      { categoryCode: "TOPPING", name: "榜单推荐", list: [style, chart(2, "潮流风向榜")] },
+      { categoryCode: "MUSIC_STYLE", name: "曲风榜", list: [
+        style, { ...chart(3, "外链"), targetType: "H5" }, { ...chart(4, "不可用"), canPlay: false },
+        chart(5, "荣耀音乐热歌榜"), chart(0, "错误编号"), chart(1, "重复"),
+      ] },
+    ] });
+    if (path === "/api/toplist/detail") return response({ code: 200, list: [
+      { id: 1, name: "旧榜", subscribed: true, trackCount: 100, coverImgUrl: "https://p1.music.126.net/old.jpg" },
+      { id: 3, name: "外链" }, { id: 4, name: "不可用" }, { id: 6, name: "网易云电音榜" },
+    ] });
+    throw new Error(url);
+  });
+  const [a, b] = await Promise.all([plugin.browse({ page: "charts" }), plugin.browse({ page: "charts" })]);
+  assert.deepEqual(a, b);
+  assert.deepEqual(seen.sort(), ["/api/toplist/detail", "/api/toplist/detail/v2"]);
+  assert.deepEqual(a.sections.map(s => [s.title, s.playlists.map(p => p.id)]), [
+    ["曲风榜", ["1"]], ["榜单推荐", ["2"]], ["更多榜单", ["6"]],
+  ]);
+  const first = a.sections[0].playlists[0];
+  assert.equal(first.name, style.name);
+  assert.match(first.imageUrl, /style\.jpg/);
+  assert.equal(first.saved, true);
+  assert.equal(first.trackCount, 100);
+});
+
+test("charts survive either endpoint failing but respect session expiration", async () => {
+  for (const failed of ["legacy", "modern", "expired"]) {
+    const { plugin, storage } = await setup(async url => {
+      if (url.endsWith("/v2")) {
+        if (failed === "modern") throw new Error("offline");
+        return response({ code: 200, data: [{ name: "曲风榜", list: [
+          { id: 1, name: "曲风", targetType: "PLAYLIST", canPlay: true },
+        ] }] });
+      }
+      if (failed === "legacy") throw new Error("offline");
+      if (failed === "expired") return response({ code: 301 });
+      return response({ code: 200, list: [{ id: 2, name: "飙升榜" }] });
+    }, signedInSession());
+    const page = plugin.browse({ page: "charts" });
+    if (failed === "expired") {
+      await assert.rejects(page, { code: "signIn" });
+      assert.equal(storage.has("session"), false);
+    } else {
+      assert.equal((await page).sections[0].playlists[0].id, failed === "modern" ? "2" : "1");
+    }
+  }
+});
+
+test("square retains every distinct category beyond the first 24", async () => {
+  const tags = Array.from({ length: 33 }, (_, i) => ({ name: "分类" + i }));
+  const { plugin } = await setup(async url => url.endsWith("/tags")
+    ? response({ code: 200, tags: [...tags, null, tags[2]] })
+    : response({ code: 200, playlists: [] }));
+  const page = await plugin.browse({ page: "square" });
+  assert.deepEqual(page.sections.find(s => s.links).links.map(l => l.title), tags.map(t => t.name));
+});
+
+const completeSong = id => ({ ...song(id), al: { ...song(id).al, picUrl: "https://p1.music.126.net/album.jpg" } });
+
+test("daily reuses complete songs and updates earlier cached privileges without a detail request", async () => {
+  let allowed = true;
+  const { plugin } = await setup(async url => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8 } });
+    assert.ok(url.includes("/api/v3/discovery/recommend/songs"));
+    return response({ code: 200, data: { dailySongs: [
+      { ...completeSong(1), privilege: { id: 1, st: 0, pl: allowed ? 320000 : 0 } },
+    ] } });
+  }, signedInSession());
+  const read = async () => (await plugin.browse({ page: "daily" })).sections[0].tracks[0];
+  assert.equal((await read()).unavailable, false);
+  allowed = false;
+  assert.equal((await read()).unavailable, true);
+});
+
+test("playlist looks up only missing metadata or privileges and keeps order, restrictions and gaps", async () => {
+  const batches = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("/api/v6/playlist/detail")) return response({ code: 200, playlist: {
+      id: 7, trackCount: 7, trackIds: [3, 1, 2, 4, 5, 6, 1].map(id => ({ id })),
+      tracks: [completeSong(1), completeSong(2), completeSong(3), song(4), completeSong(5)],
+    }, privileges: [fullPrivilege(3), { ...fullPrivilege(2), st: -1 }, { ...fullPrivilege(1), pl: 0 },
+      fullPrivilege(4), { id: 5, st: 0 }] });
+    const { path, data } = decode(init.body);
+    assert.equal(path, "/api/v3/song/detail");
+    batches.push(JSON.parse(data.c).map(item => item.id));
+    return makeDetailResponse([4, 5]);
+  });
+  const list = await plugin.playlist({ id: "7" });
+  assert.deepEqual(batches, [[4, 5, 6]]);
+  assert.deepEqual(list.tracks.map(t => t.id), ["3", "1", "2", "4", "5", "6", "1"]);
+  assert.deepEqual(list.tracks.map(t => t.unavailable), [false, true, true, false, false, true, true]);
+});
+
+test("rapid playlist moves preserve both edits and serialize removal on the same list", async () => {
+  let order = [1, 2, 3, 4];
+  const commits = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8 } });
+    if (url.includes("/api/v6/playlist/detail")) return response({ code: 200, playlist: {
+      id: 8, trackCount: order.length, trackIds: order.map(id => ({ id })),
+    } });
+    const data = parseManipulateParams(url, init);
+    const ids = JSON.parse(data.trackIds);
+    await new Promise(resolve => setImmediate(resolve));
+    order = data.op === "del" ? order.filter(id => !ids.includes(id)) : ids;
+    commits.push(order);
+    return response({ code: 200 });
+  }, signedInSession());
+  await Promise.all([
+    plugin.movePlaylistTrack({ id: "8", from: 1, to: 0 }),
+    plugin.movePlaylistTrack({ id: "8", from: 3, to: 2 }),
+    plugin.removeFromPlaylist({ id: "8", trackIds: ["1"] }),
+  ]);
+  assert.deepEqual(commits, [[2, 1, 3, 4], [2, 1, 4, 3], [2, 4, 3]]);
+});
+
+test("a delayed like retry cannot undo a later unlike or block a different song", async () => {
+  const calls = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8 } });
+    const { data } = decode(init.body);
+    calls.push([data.trackId, data.like]);
+    return response({ code: calls.length === 1 ? 405 : 200 });
+  }, signedInSession());
+  const first = plugin.like({ id: "1", on: true });
+  await new Promise(resolve => setImmediate(resolve));
+  const last = plugin.like({ id: "1", on: false });
+  await plugin.like({ id: "2", on: true });
+  await Promise.all([first, last]);
+  assert.deepEqual(calls, [["1", "true"], ["2", "true"], ["1", "true"], ["1", "false"]]);
+});
+
+test("queued writes stop at logout and a failed operation does not poison the queue", async () => {
+  let writes = 0;
+  const { plugin } = await setup(async url => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8 } });
+    writes++;
+    if (writes === 1) return response({ code: 500 });
+    if (writes === 3) await plugin.signOut();
+    return response({ code: 200 });
+  }, signedInSession());
+  const toggle = on => plugin.like({ id: "9", on });
+  const a = await Promise.allSettled([toggle(true), toggle(false)]);
+  assert.deepEqual(a.map(x => x.status), ["rejected", "fulfilled"]);
+  const b = await Promise.allSettled([toggle(true), toggle(false)]);
+  assert.deepEqual(b.map(x => x.status), ["rejected", "rejected"]);
+  assert.equal(writes, 3);
+});
+
+test("concurrent profile and liked reads share work, and episode likes use the program ID", async () => {
+  let accounts = 0, likes = 0;
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) {
+      accounts++;
+      return response({ code: 200, profile: { userId: 8 } });
+    }
+    const { path } = decode(init.body);
+    if (path === "/api/song/like/get") {
+      likes++;
+      return response({ code: 200, ids: [1] });
+    }
+    assert.ok(["/api/resource/like", "/api/resource/unlike"].includes(path));
+    return response({ code: 200 });
+  }, signedInSession());
+  const id = "program:42:1";
+  await plugin.likeEpisode({ id, on: true });
+  assert.deepEqual(await plugin.isLiked({ ids: ["program:42"] }), { "program:42": true });
+  assert.equal(likes, 0);
+  await plugin.likeEpisode({ id, on: false });
+  assert.equal((await plugin.isLiked({ ids: [id] }))[id], false);
+  await plugin.likeEpisode({ id, on: true });
+  const [, a, b] = await Promise.all([plugin.account(), plugin.isLiked({ ids: ["1", id] }), plugin.isLiked({ ids: ["2"] })]);
+  assert.deepEqual(a, { "1": true, [id]: true });
+  assert.deepEqual(b, { "2": false });
+  assert.deepEqual([accounts, likes], [1, 1]);
+  await plugin.signOut();
+  assert.equal((await plugin.isLiked({ ids: [id] }))[id], false);
+});
+
+test("concurrent account reads persist once, unchanged responses do not write, and cookie renewal persists", async () => {
+  for (const guest of [true, false]) {
+    let requests = 0, writes = 0, renew = false;
+    const { plugin, storage } = await setup(async url => {
+      if (url.includes("account/get")) {
+        requests++;
+        return response({ code: 200, profile: { userId: 8, nickname: "Fixture" } });
+      }
+      return response({ code: 200, result: {} }, renew ? ["NMTID=new; Path=/"] : []);
+    }, guest ? undefined : signedInSession());
+    host.storage.set = (key, value) => { writes++; storage.set(key, structuredClone(value)); };
+    host.storage.remove = key => { writes++; storage.delete(key); };
+    await Promise.all([plugin.account(), plugin.account(), plugin.account()]);
+    assert.equal(requests, guest ? 0 : 1);
+    assert.equal(writes, guest ? 0 : 1);
+    writes = 0;
+    await plugin.suggest({ query: "music" });
+    assert.equal(writes, 0);
+    renew = true;
+    await plugin.suggest({ query: "musical" });
+    await plugin.suggest({ query: "musicals" });
+    assert.equal(writes, guest ? 0 : 1);
+    if (!guest) assert.equal(storage.get("session").cookies.NMTID, "new");
+  }
+});
+
+test("liked pages do not return old tracks after a logout or unlike during detail loading", async () => {
+  for (const logout of [true, false]) {
+    const { plugin } = await setup(async (url, init) => {
+      if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8 } });
+      const { path } = decode(init.body);
+      if (path === "/api/song/like/get") return response({ code: 200, ids: [1] });
+      if (path === "/api/radio/like") return response({ code: 200 });
+      assert.equal(path, "/api/v3/song/detail");
+      const res = makeDetailResponse([1]);
+      if (logout) res.headers.getSetCookie = () => { queueMicrotask(() => plugin.signOut()); return []; };
+      else await plugin.like({ id: "1", on: false });
+      return res;
+    }, signedInSession());
+    await assert.rejects(plugin.liked({}), logout ? /账号状态已改变/ : /喜欢状态已更新/);
+  }
+});
+
+test("playlist permission denial preserves a valid login", async () => {
+  const { plugin, storage } = await setup(async url => url.includes("account/get")
+    ? response({ code: 200, profile: { userId: 8 } })
+    : response({ code: 401 }), signedInSession());
+  await assert.rejects(plugin.playlist({ id: "9" }), { code: "unavailable" });
+  assert.equal(storage.has("session"), true);
+  assert.equal((await plugin.account()).id, "8");
+});
+
+test("rapid subscriptions to one playlist keep the last choice", async () => {
+  const actions = [];
+  const { plugin } = await setup(async (url, init) => {
+    if (url.includes("account/get")) return response({ code: 200, profile: { userId: 8 } });
+    const { path } = decode(init.body);
+    if (path.endsWith("/subscribe")) await new Promise(resolve => setImmediate(resolve));
+    actions.push(path);
+    return response({ code: 200 });
+  }, signedInSession());
+  await Promise.all([true, false].map(on => plugin.savePlaylist({ id: "123", on })));
+  assert.deepEqual(actions, ["/api/playlist/subscribe", "/api/playlist/unsubscribe"]);
 });

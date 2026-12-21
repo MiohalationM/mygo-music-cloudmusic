@@ -31,6 +31,9 @@ let epoch = 0;
 let profileCheckedAt = 0;
 let likedCache = null;
 let likedRevision = 0;
+const likedPrograms = new Set();
+const pendingReads = new Map();
+const pendingWrites = new Map();
 const pendingStreams = new Map();
 let discoveryCovers = null;
 let discoveryArt = null;
@@ -135,11 +138,13 @@ function persistSession() {
   else host.storage.remove("session");
 }
 
-function clearSession() {
+function resetSessionState() {
   epoch++;
-  session = { cookies: {}, profile: null };
   profileCheckedAt = 0;
   likedCache = null;
+  likedPrograms.clear();
+  pendingReads.clear();
+  pendingWrites.clear();
   pendingStreams.clear();
   pageCache.clear();
   discoveryCovers = null;
@@ -151,18 +156,24 @@ function clearSession() {
   heartState = null;
   pendingHeart = null;
   commentSnapshot = null;
+}
+
+function clearSession() {
+  resetSessionState();
+  session = { cookies: {}, profile: null };
   host.storage.remove("session");
 }
 
 function acceptResponseCookies(response, activeSession) {
   const wasSignedIn = !!activeSession.cookies.MUSIC_U;
+  const before = cookieHeader(activeSession.cookies);
   acceptCookies(response, activeSession.cookies);
   if (activeSession === session) {
     if (wasSignedIn && !activeSession.cookies.MUSIC_U) {
       clearSession();
       throw fail("signIn", "网易云登录状态已失效，请重新登录");
     }
-    persistSession();
+    if (activeSession.cookies.MUSIC_U && cookieHeader(activeSession.cookies) !== before) persistSession();
   }
 }
 
@@ -400,10 +411,11 @@ function sessionKey(activeSession) {
 function invalidateSessionPages(activeSession = currentSession()) {
   const key = sessionKeys.get(activeSession);
   if (!key) return;
-  const token = `|${key}|`;
-  for (const name of pageCache.keys()) {
-    const first = name.indexOf("|");
-    if (first >= 0 && name.startsWith(token, first)) pageCache.delete(name);
+  for (const [name, entry] of pageCache) {
+    if (entry.sessionKey !== key) continue;
+    // Daily tracks carry no library state. Keep them until their edition expires.
+    if (entry.key.startsWith("daily:tag:") || entry.key === "browse:daily:categories") continue;
+    pageCache.delete(name);
   }
 }
 
@@ -440,11 +452,12 @@ function songCacheFor(activeSession) {
 // Shares one in-flight or finished result per page and account for `ttl` ms.
 // Failures are never kept, so a retry always reaches the network.
 function cachedPage(key, ttl, loader) {
-  const full = `${epoch}|${sessionKey(currentSession())}|${key}`;
+  const owner = sessionKey(currentSession());
+  const full = `${epoch}|${owner}|${key}`;
   const now = Date.now();
   const hit = pageCache.get(full);
   if (hit && hit.expires > now) return hit.promise;
-  const entry = { promise: loader(), expires: now + ttl };
+  const entry = { key, sessionKey: owner, promise: loader(), expires: now + ttl };
   pageCache.set(full, entry);
   if (pageCache.size > 40) {
     for (const [name, value] of pageCache) if (value.expires <= now) pageCache.delete(name);
@@ -453,17 +466,40 @@ function cachedPage(key, ttl, loader) {
   return entry.promise;
 }
 
+// Trust complete tracks from daily and playlist responses only. Search
+// previews may report stale playback privileges.
+function completeSongs(originals, privileges) {
+  const byID = new Map((Array.isArray(privileges) ? privileges : []).filter(Boolean).map(p => [String(p.id), p]));
+  const complete = new Map();
+  for (const song of originals) {
+    const id = validNumericID(song?.id);
+    if (!id) continue;
+    const p = byID.get(id) || song.privilege;
+    const artists = song.ar || song.artists;
+    const album = song.al || song.album;
+    const duration = song.dt || song.duration;
+    if (String(p?.id) !== id || !Number.isFinite(p.st) || !Number.isFinite(p.pl) ||
+        !song.name || !Array.isArray(artists) || !artists.length || !artists.every(a => a?.name) ||
+        !album?.picUrl || !Number.isFinite(duration) || duration <= 0) continue;
+    complete.set(id, { ...song, privilege: p });
+  }
+  return complete;
+}
+
 async function songDetails(ids, originals = [], options = {}) {
   if (!ids.length) return [];
   const activeSession = options.session || currentSession();
   const cache = songCacheFor(activeSession);
   const now = Date.now();
+  const supplied = options.reuseDetails ? completeSongs(originals, options.privileges) : null;
   const hits = new Map();
   const missingSet = new Set();
   for (const rawId of ids) {
     const key = String(rawId);
     if (hits.has(key) || missingSet.has(key)) continue;
-    const hit = cache.get(key);
+    // A newer permission in a list must supersede a previous cached one.
+    const song = supplied?.get(key);
+    const hit = song ? { song, at: now } : cache.get(key);
     if (hit && now - hit.at <= SONG_CACHE_TTL) {
       // Refresh LRU position so active entries survive capacity pruning.
       cache.delete(key);
@@ -484,10 +520,10 @@ async function songDetails(ids, originals = [], options = {}) {
     const privileges = new Map((data.privileges || []).map((p) => [String(p.id), p]));
     return (data.songs || []).map((song) => ({ ...song, privilege: privileges.get(String(song.id)) || song.privilege }));
   }));
-  const fetched = new Map();
   for (const song of results.flat()) {
     const key = String(song.id);
-    fetched.set(key, song);
+    if (!missingSet.has(key)) continue;
+    hits.set(key, song);
     cache.delete(key);
     cache.set(key, { song, at: now });
   }
@@ -498,16 +534,42 @@ async function songDetails(ids, originals = [], options = {}) {
       cache.delete(name);
     }
   }
-  const fallback = new Map(originals.map((song) => [String(song.id), song]));
+  const fallback = new Map(originals.filter(Boolean).map((song) => [String(song.id), song]));
   // MyGo advances offset by the number of returned tracks. Keep a slot for
   // every requested ID, including songs removed from the detail response.
   return ids.map((id) => {
     const key = String(id);
-    return hits.get(key) || fetched.get(key) || {
+    return hits.get(key) || {
       ...(fallback.get(key) || { id, name: "歌曲暂不可用" }),
       privilege: { st: -1, pl: 0 },
     };
   });
+}
+
+// Scope in-flight work to a login generation, even while QR login is pending.
+async function sharedRead(name, load) {
+  const key = `${epoch}:${name}`;
+  const pending = pendingReads.get(key) || load();
+  pendingReads.set(key, pending);
+  try { return await pending; }
+  finally { if (pendingReads.get(key) === pending) pendingReads.delete(key); }
+}
+
+async function orderedWrite(name, write) {
+  const generation = epoch;
+  const activeSession = currentSession();
+  const key = `${generation}:${name}`;
+  const previous = pendingWrites.get(key);
+  const run = async () => {
+    checkAccountSession(activeSession, generation);
+    await requireAccount();
+    checkAccountSession(activeSession, generation);
+    return write(activeSession, generation);
+  };
+  const pending = previous ? previous.then(run, run) : run();
+  pendingWrites.set(key, pending);
+  try { return await pending; }
+  finally { if (pendingWrites.get(key) === pending) pendingWrites.delete(key); }
 }
 
 async function profileFor(activeSession) {
@@ -522,15 +584,19 @@ export async function account() {
   if (activeSession.profile && Date.now() - profileCheckedAt < 60000) {
     return activeSession.profile.page ? activeSession.profile : { ...activeSession.profile, page: "me" };
   }
+  const generation = epoch;
   try {
-    const profile = await profileFor(activeSession);
-    // A QR login can finish without another epoch change. Do not apply the
-    // previous account's profile or sign-out to that newly accepted session.
-    if (activeSession !== session) throw new Error("账号状态已改变，请重试");
-    if (!profile) { clearSession(); return null; }
-    activeSession.profile = profile;
-    profileCheckedAt = Date.now();
-    persistSession();
+    const profile = await sharedRead("profile", async () => {
+      const current = await profileFor(activeSession);
+      checkAccountSession(activeSession, generation);
+      if (!current) { clearSession(); return null; }
+      const changed = JSON.stringify(activeSession.profile) !== JSON.stringify(current);
+      activeSession.profile = current;
+      profileCheckedAt = Date.now();
+      if (changed) persistSession();
+      return current;
+    });
+    if (profile) checkAccountSession(activeSession, generation);
     return profile;
   } catch (error) {
     if (error.code === "signIn") return null;
@@ -568,20 +634,8 @@ export async function signIn() {
       if (startedEpoch !== epoch) break;
       session = pending;
       // Reject requests started against the previous account during QR login.
-      epoch++;
-      pendingStreams.clear();
-      pageCache.clear();
-      discoveryCovers = null;
-      discoveryArt = null;
-      pendingCoverPool = null;
-      dailyCategoryByTag.clear();
-      dailyTagOfficialCovers.clear();
-      lastDailyServerDay = null;
-      heartState = null;
-      pendingHeart = null;
+      resetSessionState();
       profileCheckedAt = Date.now();
-      likedCache = null;
-      commentSnapshot = null;
       persistSession();
       host.signInPrompt({ text: "登录成功" });
       return pending.profile;
@@ -733,7 +787,7 @@ async function dailyRecommendTracks(activeSession, generation) {
   const songs = data.data?.dailySongs || [];
   if (!songs.length) return [];
   const tracks = (await songDetails(songs.map(song => song.id), songs, {
-    session: activeSession, keepSession: true,
+    session: activeSession, keepSession: true, reuseDetails: true,
   })).map(toTrack);
   checkAccountSession(activeSession, generation);
   return tracks;
@@ -1629,7 +1683,7 @@ async function loadBrowse({ page }) {
   if (page === "square") {
     const [tagsRes, listRes] = await Promise.all([
       request("/api/playlist/highquality/tags", {}, { keepSession: true }),
-      request("/api/playlist/highquality/list", { cat: "全部", limit: SQUARE_FEATURED_LIMIT + 24 }, { keepSession: true }),
+      request("/api/playlist/highquality/list", { cat: "全部", limit: SQUARE_FEATURED_LIMIT + 36 }, { keepSession: true }),
     ]);
     const seenIds = new Set();
     const rawPlaylists = [];
@@ -1681,7 +1735,6 @@ async function loadBrowse({ page }) {
         seenTags.add(tag.name);
         return true;
       })
-      .slice(0, 24)
       .map(tag => ({
         title: tag.name,
         subtitle: "精品歌单",
@@ -1826,12 +1879,7 @@ async function loadBrowse({ page }) {
     const generation = epoch;
     await requireAccount();
     checkAccountSession(activeSession, generation);
-    const data = await request("/api/v3/discovery/recommend/songs", {}, { session: activeSession });
-    checkAccountSession(activeSession, generation);
-    const songs = data.data?.dailySongs || [];
-    const tracks = (await songDetails(songs.map(song => song.id), songs, {
-      session: activeSession, keepSession: true,
-    })).map(toTrack);
+    const tracks = await dailyRecommendTracks(activeSession, generation);
     checkAccountSession(activeSession, generation);
     const edition = dailyEditionInfo(recentDailyServerDay());
     return {
@@ -1970,7 +2018,7 @@ async function loadBrowse({ page }) {
         throw fail("unavailable", "暂时没拿到这个分类的推荐，请稍后重试");
       }
       const tracks = (await songDetails(songs.map(song => song.id), songs, {
-        session: activeSession, keepSession: true,
+        session: activeSession, keepSession: true, reuseDetails: true,
       })).map(toTrack);
       checkAccountSession(activeSession, generation);
       return {
@@ -1998,24 +2046,78 @@ async function loadBrowse({ page }) {
     return { title: "个性化歌单", sections: [{ playlists, empty: "暂时没有推荐歌单" }] };
   }
   if (page !== "charts") throw fail("unsupported", "没有这个页面");
-  const data = await request("/api/toplist/detail");
-  const seenChartIds = new Set();
-  const rawCharts = [];
-  for (const item of data.list || []) {
-    const id = validNumericID(item?.id);
-    if (!id || seenChartIds.has(id)) continue;
-    seenChartIds.add(id);
-    rawCharts.push(item);
+  return loadCharts();
+}
+
+async function loadCharts() {
+  const activeSession = currentSession();
+  const generation = epoch;
+  const options = { session: activeSession, keepSession: true };
+  const [modern, legacy] = await Promise.allSettled([
+    request("/api/toplist/detail/v2", {}, options),
+    request("/api/toplist/detail", {}, options),
+  ]);
+  for (const result of [modern, legacy]) {
+    if (result.reason?.code === "signIn") throw result.reason;
   }
-  const cleanCharts = rawCharts.filter(item => !SPONSORED_CHART_PATTERN.test(item.name || ""));
-  const sourceCharts = cleanCharts.length ? cleanCharts : rawCharts;
+  checkAccountSession(activeSession, generation);
+  const groups = modern.value?.data;
+  const list = legacy.value?.list;
+  const remaining = new Map();
+  for (const item of Array.isArray(list) ? list : []) {
+    const id = validNumericID(item?.id);
+    if (!id || remaining.has(id) || !item.name || SPONSORED_CHART_PATTERN.test(item.name)) continue;
+    remaining.set(id, item);
+  }
+
+  const sections = [];
+  const seen = new Set();
+  // Recommendations repeat charts from their own categories. Give those
+  // categories first choice and keep recommendations unique to TOPPING.
+  const categories = Array.isArray(groups) ? groups.filter(g => g?.name && Array.isArray(g.list)) : [];
+  const ordered = categories.filter(g => g.categoryCode !== "TOPPING")
+    .concat(categories.filter(g => g.categoryCode === "TOPPING"));
+  for (const group of ordered) {
+    const playlists = [];
+    for (const item of group.list) {
+      const id = validNumericID(item?.id);
+      if (!id || seen.has(id)) continue;
+      if (item.canPlay === false || (item.targetType && item.targetType !== "PLAYLIST") ||
+          SPONSORED_CHART_PATTERN.test(item.name || "")) {
+        remaining.delete(id);
+        continue;
+      }
+      if (item.targetType !== "PLAYLIST" || item.canPlay !== true || !item.name) continue;
+      const metadata = remaining.get(id);
+      playlists.push(toPlaylist({ ...metadata, id, name: item.name, coverImgUrl: item.coverUrl || metadata?.coverImgUrl }));
+      seen.add(id);
+      remaining.delete(id);
+    }
+    if (playlists.length) sections.push({ title: group.name, playlists });
+  }
+  if (!sections.length) {
+    if (!Array.isArray(list) && !categories.length) {
+      throw legacy.reason || modern.reason || new Error("网易云返回了无效的排行榜数据");
+    }
+    sections.push(...legacyChartSections(remaining.values()));
+  } else if (remaining.size) {
+    sections.push({ title: "更多榜单", playlists: [...remaining.values()].map(toPlaylist) });
+  }
+  return {
+    title: "排行榜",
+    subtitle: "网易云音乐 · 官方与特色榜单",
+    sections: sections.length ? sections : [{ playlists: [], empty: "暂时没有排行榜" }],
+  };
+}
+
+function legacyChartSections(sourceCharts) {
   const official = [];
   const globalCharts = [];
   const genreCharts = [];
   for (const item of sourceCharts) {
     const name = item.name || "";
     const mapped = toPlaylist(item);
-    if (OFFICIAL_CHART_NAMES.has(name) || (item.ToplistType && !SPONSORED_CHART_PATTERN.test(name))) {
+    if (OFFICIAL_CHART_NAMES.has(name) || item.ToplistType) {
       official.push(mapped);
     } else if (GLOBAL_CHART_PATTERN.test(name)) {
       globalCharts.push(mapped);
@@ -2027,11 +2129,7 @@ async function loadBrowse({ page }) {
   if (official.length) chartSections.push({ title: "官方榜", playlists: official });
   if (genreCharts.length) chartSections.push({ title: "曲风与特色榜", playlists: genreCharts });
   if (globalCharts.length) chartSections.push({ title: "全球与语种榜", playlists: globalCharts });
-  return {
-    title: "排行榜",
-    subtitle: "网易云音乐 · 官方与特色榜单",
-    sections: chartSections.length ? chartSections : [{ playlists: sourceCharts.map(toPlaylist), empty: "暂时没有排行榜" }],
-  };
+  return chartSections;
 }
 
 export async function playlists() {
@@ -2058,7 +2156,7 @@ export async function playlist({ id }) {
   const activeSession = currentSession();
   const generation = epoch;
   const data = await request("/api/v6/playlist/detail", { id: idOf(id), n: PLAYLIST_LIMIT }, {
-    session: activeSession,
+    session: activeSession, keepSession: true,
   });
   checkAccountSession(activeSession, generation);
   if (!data.playlist) throw fail("unavailable", "歌单不存在或当前账号无权访问");
@@ -2066,7 +2164,9 @@ export async function playlist({ id }) {
   const rawTrackIds = Array.isArray(source.trackIds) ? source.trackIds : null;
   const ids = (rawTrackIds || source.tracks || []).slice(0, PLAYLIST_LIMIT).map((track) => track.id);
   const result = toPlaylist(source);
-  result.tracks = (await songDetails(ids, source.tracks || [], { session: activeSession })).map(toTrack);
+  result.tracks = (await songDetails(ids, source.tracks || [], {
+    session: activeSession, keepSession: true, reuseDetails: true, privileges: data.privileges,
+  })).map(toTrack);
   checkAccountSession(activeSession, generation);
   if (rawTrackIds && rawTrackIds.length >= (source.trackCount || 0)) {
     const normalized = rawTrackIds.map(track => validNumericID(track?.id)).filter(Boolean);
@@ -2171,56 +2271,34 @@ export async function savedAlbums({ offset = 0 }) {
   return { albums, more: !!data.hasMore && albums.length > 0 };
 }
 
+function updateSubscription(resource, id, path, params) {
+  return orderedWrite(`${resource}:${Number(id)}`, async (activeSession, generation) => {
+    await eapi(path, params, { session: activeSession, keepSession: true });
+    checkAccountSession(activeSession, generation);
+    invalidateSessionPages(activeSession);
+  });
+}
+
 export async function saveAlbum({ id, on }) {
   const aid = idOf(id);
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await eapi(on ? "/api/album/sub" : "/api/album/unsub", { id: aid }, {
-    session: activeSession, keepSession: true,
-  });
-  checkAccountSession(activeSession, generation);
-  invalidateSessionPages(activeSession);
+  return updateSubscription("album", aid, on ? "/api/album/sub" : "/api/album/unsub", { id: aid });
 }
 
 export async function followArtist({ id, on }) {
   const aid = idOf(id);
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await eapi(on ? "/api/artist/sub" : "/api/artist/unsub", {
+  return updateSubscription("artist", aid, on ? "/api/artist/sub" : "/api/artist/unsub", {
     artistId: aid, artistIds: JSON.stringify([aid]),
-  }, { session: activeSession, keepSession: true });
-  checkAccountSession(activeSession, generation);
-  invalidateSessionPages(activeSession);
+  });
 }
 
 export async function savePlaylist({ id, on }) {
   const pid = idOf(id);
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await eapi(on ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe", { id: pid }, {
-    session: activeSession, keepSession: true,
-  });
-  checkAccountSession(activeSession, generation);
-  invalidateSessionPages(activeSession);
+  return updateSubscription("playlist", pid, on ? "/api/playlist/subscribe" : "/api/playlist/unsubscribe", { id: pid });
 }
 
 export async function subscribeShow({ id, on }) {
   const sid = idOf(id);
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await eapi(on ? "/api/djradio/sub" : "/api/djradio/unsub", { id: sid }, {
-    session: activeSession, keepSession: true,
-  });
-  checkAccountSession(activeSession, generation);
-  invalidateSessionPages(activeSession);
+  return updateSubscription("show", sid, on ? "/api/djradio/sub" : "/api/djradio/unsub", { id: sid });
 }
 
 async function artistAlbums(id) {
@@ -2266,78 +2344,87 @@ async function retryTransientRisk(fn, activeSession, generation) {
   }
 }
 
-async function likedIDs() {
-  const activeSession = currentSession();
-  const generation = epoch;
-  const profile = await requireAccount();
-  checkAccountSession(activeSession, generation);
-  if (likedCache && likedCache.uid === profile.id && Date.now() - likedCache.at < 60000) return likedCache.ids;
-  const revision = likedRevision;
-  const data = await retryTransientRisk(
-    () => eapi("/api/song/like/get", { uid: profile.id }, { session: activeSession, keepSession: true }),
-    activeSession, generation,
-  );
+function checkLikes(activeSession, generation, revision) {
   checkAccountSession(activeSession, generation);
   if (revision !== likedRevision) throw new Error("喜欢状态已更新，请重试");
-  const ids = (data.ids || []).map(String);
-  likedCache = { uid: profile.id, ids, at: Date.now() };
-  return ids;
+}
+
+async function likedIDs(activeSession, generation, revision) {
+  const profile = await requireAccount();
+  checkLikes(activeSession, generation, revision);
+  if (likedCache && likedCache.uid === profile.id && Date.now() - likedCache.at < 60000) return likedCache.ids;
+  return sharedRead(`likes:${revision}`, async () => {
+    const data = await retryTransientRisk(
+      () => eapi("/api/song/like/get", { uid: profile.id }, { session: activeSession, keepSession: true }),
+      activeSession, generation,
+    );
+    checkLikes(activeSession, generation, revision);
+    const ids = (data.ids || []).map(String);
+    likedCache = { uid: profile.id, ids, at: Date.now() };
+    return ids;
+  });
 }
 
 export async function liked({ offset = 0 }) {
   offset = pageOffset(offset);
-  const ids = await likedIDs();
-  return { tracks: (await songDetails(ids.slice(offset, offset + PAGE_SIZE))).map(toTrack), more: offset + PAGE_SIZE < ids.length };
+  const activeSession = currentSession();
+  const generation = epoch;
+  const revision = likedRevision;
+  const ids = await likedIDs(activeSession, generation, revision);
+  checkLikes(activeSession, generation, revision);
+  const songs = await songDetails(ids.slice(offset, offset + PAGE_SIZE), [], { session: activeSession, keepSession: true });
+  checkLikes(activeSession, generation, revision);
+  return { tracks: songs.map(toTrack), more: offset + PAGE_SIZE < ids.length };
 }
 
 export async function isLiked({ ids }) {
   const identities = ids.map(id => ({ id, ...trackIdentity(id) }));
-  const songs = identities.filter(item => !item.program);
   const result = Object.fromEntries(ids.map(id => [id, false]));
-  // The host also asks about episode IDs. This read-only podcast integration
-  // does not export likeEpisode and must not query song likes for episodes.
-  if (!songs.length) return result;
-  currentSession();
-  if (!session.cookies.MUSIC_U) return result;
-  const liked = new Set(await likedIDs());
-  for (const item of songs) result[item.id] = liked.has(item.audio);
+  const activeSession = currentSession();
+  if (!activeSession.cookies.MUSIC_U) return result;
+  const generation = epoch;
+  const revision = likedRevision;
+  const songs = identities.some(item => !item.program)
+    ? new Set(await likedIDs(activeSession, generation, revision)) : null;
+  checkLikes(activeSession, generation, revision);
+  // Program IDs are separate from song likes. Only remember confirmed actions
+  // for this login, since the episode list can return just the total like count.
+  for (const item of identities) result[item.id] = item.program ? likedPrograms.has(item.program) : songs.has(item.audio);
   return result;
 }
 
 export async function like({ id, on }) {
   const identity = trackIdentity(id);
   if (identity.program) throw fail("unsupported", "暂不支持喜欢或取消喜欢播客节目");
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await retryTransientRisk(
-    () => eapi("/api/radio/like", { alg: "itembased", trackId: identity.audio, like: String(!!on), time: "3" }, {
-      session: activeSession, keepSession: true,
-    }),
-    activeSession, generation,
-  );
-  checkAccountSession(activeSession, generation);
-  likedRevision++;
-  likedCache = null;
-  invalidateSessionPages(activeSession);
+  return orderedWrite(`like:${Number(identity.audio)}`, async (activeSession, generation) => {
+    await retryTransientRisk(
+      () => eapi("/api/radio/like", { alg: "itembased", trackId: identity.audio, like: String(!!on), time: "3" }, {
+        session: activeSession, keepSession: true,
+      }),
+      activeSession, generation,
+    );
+    checkAccountSession(activeSession, generation);
+    likedRevision++;
+    likedCache = null;
+    invalidateSessionPages(activeSession);
+  });
 }
 
 export async function likeEpisode({ id, on }) {
   const identity = trackIdentity(id);
   if (!identity.program) throw fail("unsupported", "仅支持点赞或取消点赞播客节目");
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await retryTransientRisk(
-    () => eapi(on ? "/api/resource/like" : "/api/resource/unlike", { threadId: identity.thread }, {
-      session: activeSession, keepSession: true,
-    }),
-    activeSession, generation,
-  );
-  checkAccountSession(activeSession, generation);
-  invalidateSessionPages(activeSession);
+  return orderedWrite(`episode:${identity.program}`, async (activeSession, generation) => {
+    await retryTransientRisk(
+      () => eapi(on ? "/api/resource/like" : "/api/resource/unlike", { threadId: identity.thread }, {
+        session: activeSession, keepSession: true,
+      }),
+      activeSession, generation,
+    );
+    checkAccountSession(activeSession, generation);
+    if (on) likedPrograms.add(identity.program);
+    else likedPrograms.delete(identity.program);
+    invalidateSessionPages(activeSession);
+  });
 }
 
 function checkAccountSession(activeSession, generation) {
@@ -2386,37 +2473,36 @@ async function manipulatePlaylistTracks(op, id, trackIds) {
     return String(Number(identity.audio));
   }))];
   if (!ids.length) return;
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  let data = await submitPlaylistTracks(op, pid, ids, activeSession, generation);
-  if (op === "add" && Number(data.code) === 502) {
-    // A duplicate rejects the whole batch. Only retry songs proved absent;
-    // never treat an unexplained 502 or a concurrent edit as successful.
-    const present = await playlistTrackIDs(pid, activeSession, generation);
-    const missing = ids.filter(trackID => !present.has(trackID));
-    if (!missing.length) {
-      throw fail("duplicate", ids.length === 1 ? "这首歌已经在这个歌单里了" : "这些歌曲已经在这个歌单里了");
+  return orderedWrite(`playlist:${Number(pid)}`, async (activeSession, generation) => {
+    let data = await submitPlaylistTracks(op, pid, ids, activeSession, generation);
+    if (op === "add" && Number(data.code) === 502) {
+      // A duplicate rejects the whole batch. Only retry songs proved absent;
+      // never treat an unexplained 502 or a concurrent edit as successful.
+      const present = await playlistTrackIDs(pid, activeSession, generation);
+      const missing = ids.filter(trackID => !present.has(trackID));
+      if (!missing.length) {
+        throw fail("duplicate", ids.length === 1 ? "这首歌已经在这个歌单里了" : "这些歌曲已经在这个歌单里了");
+      }
+      if (missing.length < ids.length) {
+        data = await submitPlaylistTracks(op, pid, missing, activeSession, generation);
+      }
     }
-    if (missing.length < ids.length) {
-      data = await submitPlaylistTracks(op, pid, missing, activeSession, generation);
+    if (Number(data.code) !== 200) {
+      throw new Error(`${op === "add" ? "添加到歌单" : "移出歌单"}未完成（${data.code}），请刷新歌单后重试`);
     }
-  }
-  if (Number(data.code) !== 200) {
-    throw new Error(`${op === "add" ? "添加到歌单" : "移出歌单"}未完成（${data.code}），请刷新歌单后重试`);
-  }
-  likedCache = null;
-  if (op === "del") {
-    const existing = playlistOrders.get(activeSession)?.get(pid);
-    if (existing) {
-      const removed = new Set(ids);
-      rememberPlaylistOrder(activeSession, pid, existing.filter(item => !removed.has(item)));
+    likedRevision++;
+    likedCache = null;
+    if (op === "del") {
+      const existing = playlistOrders.get(activeSession)?.get(pid);
+      if (existing) {
+        const removed = new Set(ids);
+        rememberPlaylistOrder(activeSession, pid, existing.filter(item => !removed.has(item)));
+      }
+    } else if (op === "add") {
+      forgetPlaylistOrder(activeSession, pid);
     }
-  } else if (op === "add") {
-    forgetPlaylistOrder(activeSession, pid);
-  }
-  invalidateSessionPages(activeSession);
+    invalidateSessionPages(activeSession);
+  });
 }
 
 export async function createPlaylist({ name }) {
@@ -2440,29 +2526,25 @@ export async function renamePlaylist({ id, name }) {
   const pid = idOf(id);
   const title = String(name || "").trim();
   if (!title) throw new Error("歌单名称不能为空");
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await eapi("/api/playlist/update/name", { id: pid, name: title }, {
-    session: activeSession, keepSession: true,
+  return orderedWrite(`playlist:${Number(pid)}`, async (activeSession, generation) => {
+    await eapi("/api/playlist/update/name", { id: pid, name: title }, {
+      session: activeSession, keepSession: true,
+    });
+    checkAccountSession(activeSession, generation);
+    invalidateSessionPages(activeSession);
   });
-  checkAccountSession(activeSession, generation);
-  invalidateSessionPages(activeSession);
 }
 
 export async function deletePlaylist({ id }) {
   const pid = idOf(id);
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  await eapi("/api/playlist/delete", { pid, ids: JSON.stringify([pid]) }, {
-    session: activeSession, keepSession: true,
+  return orderedWrite(`playlist:${Number(pid)}`, async (activeSession, generation) => {
+    await eapi("/api/playlist/delete", { pid, ids: JSON.stringify([pid]) }, {
+      session: activeSession, keepSession: true,
+    });
+    checkAccountSession(activeSession, generation);
+    forgetPlaylistOrder(activeSession, pid);
+    invalidateSessionPages(activeSession);
   });
-  checkAccountSession(activeSession, generation);
-  forgetPlaylistOrder(activeSession, pid);
-  invalidateSessionPages(activeSession);
 }
 
 export async function addToPlaylist({ id, trackIds }) {
@@ -2479,37 +2561,35 @@ export async function movePlaylistTrack({ id, from, to, trackId }) {
     throw new Error("无效的歌曲排序位置");
   }
   if (from === to) return;
-  const activeSession = currentSession();
-  const generation = epoch;
-  await requireAccount();
-  checkAccountSession(activeSession, generation);
-  const detail = await request("/api/v6/playlist/detail", { id: pid, n: PLAYLIST_LIMIT }, {
-    session: activeSession, keepSession: true,
+  return orderedWrite(`playlist:${Number(pid)}`, async (activeSession, generation) => {
+    const detail = await request("/api/v6/playlist/detail", { id: pid, n: PLAYLIST_LIMIT }, {
+      session: activeSession, keepSession: true,
+    });
+    checkAccountSession(activeSession, generation);
+    const source = detail.playlist;
+    const ids = (source?.trackIds || []).map(track => validNumericID(track?.id)).filter(Boolean);
+    if (String(source?.id) !== pid || ids.length < (source?.trackCount || 0)) {
+      throw new Error("无法确认歌单的完整歌曲顺序，请刷新后重试");
+    }
+    const expected = playlistOrderMap(activeSession).get(pid);
+    if (expected && (expected.length !== ids.length || expected.some((item, index) => item !== ids[index]))) {
+      throw fail("conflict", "歌单已在其他设备更新，请刷新后重新拖动");
+    }
+    if (from >= ids.length || to >= ids.length) {
+      throw new Error("无法确认歌单的完整歌曲顺序，请刷新后重试");
+    }
+    if (trackId !== undefined && trackId !== null && String(trackId) !== "" && validNumericID(trackId) !== ids[from]) {
+      throw fail("conflict", "歌单已在其他设备更新，请刷新后重新拖动");
+    }
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    await eapi("/api/playlist/manipulate/tracks", {
+      op: "update", pid, trackIds: JSON.stringify(ids.map(Number)), imme: "true",
+    }, { session: activeSession, keepSession: true });
+    checkAccountSession(activeSession, generation);
+    rememberPlaylistOrder(activeSession, pid, ids);
+    invalidateSessionPages(activeSession);
   });
-  checkAccountSession(activeSession, generation);
-  const source = detail.playlist;
-  const ids = (source?.trackIds || []).map(track => validNumericID(track?.id)).filter(Boolean);
-  if (String(source?.id) !== pid || ids.length < (source?.trackCount || 0)) {
-    throw new Error("无法确认歌单的完整歌曲顺序，请刷新后重试");
-  }
-  const expected = playlistOrderMap(activeSession).get(pid);
-  if (expected && (expected.length !== ids.length || expected.some((item, index) => item !== ids[index]))) {
-    throw fail("conflict", "歌单已在其他设备更新，请刷新后重新拖动");
-  }
-  if (from >= ids.length || to >= ids.length) {
-    throw new Error("无法确认歌单的完整歌曲顺序，请刷新后重试");
-  }
-  if (trackId !== undefined && trackId !== null && String(trackId) !== "" && validNumericID(trackId) !== ids[from]) {
-    throw fail("conflict", "歌单已在其他设备更新，请刷新后重新拖动");
-  }
-  const [moved] = ids.splice(from, 1);
-  ids.splice(to, 0, moved);
-  await eapi("/api/playlist/manipulate/tracks", {
-    op: "update", pid, trackIds: JSON.stringify(ids.map(Number)), imme: "true",
-  }, { session: activeSession, keepSession: true });
-  checkAccountSession(activeSession, generation);
-  rememberPlaylistOrder(activeSession, pid, ids);
-  invalidateSessionPages(activeSession);
 }
 
 export async function comments({ trackId, offset = 0 }) {
@@ -2858,9 +2938,6 @@ export async function stations() {
   return stationList();
 }
 
-// Candidate only: HEART is deliberately absent from stationList until live
-// account and continuation checks pass. This uses NetEase's intelligence API,
-// never the FAMILIAR radio or a local shuffle as a substitute.
 function checkHeartAccount(activeSession, generation) {
   if (activeSession !== session || generation !== epoch) {
     throw new Error("账号状态已改变，请重试");
